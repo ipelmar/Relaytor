@@ -48,6 +48,7 @@ type event struct {
 	Text     string          `json:"text,omitempty"`
 	Data     string          `json:"data,omitempty"`
 	Ready    bool            `json:"ready,omitempty"`
+	BettorID string          `json:"peer_id,omitempty"`
 }
 
 func (client *Client) dial(ctx context.Context) (net.Conn, error) {

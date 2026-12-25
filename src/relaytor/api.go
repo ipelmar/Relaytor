@@ -46,6 +46,7 @@ func ParseInvite(value string) (Invite, error) {
 // Status describes the local Bettor node and its readiness for calls.
 type Status struct {
 	ContactID ContactID
+	BettorID  string
 	Ready     bool
 }
 

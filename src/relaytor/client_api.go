@@ -17,7 +17,10 @@ func (client *Client) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	return Status{ContactID: ContactID(protocol.ContactForKey(key).String()), Ready: result.Ready}, nil
+	if result.BettorID == "" {
+		return Status{}, errors.New("Bettor did not return its peer ID")
+	}
+	return Status{ContactID: ContactID(protocol.ContactForKey(key).String()), BettorID: result.BettorID, Ready: result.Ready}, nil
 }
 func (client *Client) CreateInvite(ctx context.Context, recipient ContactID) (Invite, error) {
 	if err := ctx.Err(); err != nil {
