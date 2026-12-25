@@ -41,7 +41,8 @@ func (client *Client) AdvertiseProviders(ctx context.Context, cid string, provid
 	if err != nil {
 		return err
 	}
-	record := ProviderRecord{Issued: time.Now().UnixNano(), Expires: time.Now().Add(ProviderRecordLifetime).UnixNano(), Providers: providers, PublicKey: base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))}
+	issuedAt := time.Now()
+	record := ProviderRecord{Issued: issuedAt.UnixNano(), Expires: issuedAt.Add(ProviderRecordLifetime).UnixNano(), Providers: providers, PublicKey: base64.RawURLEncoding.EncodeToString(key.Public().(ed25519.PublicKey))}
 	record.Signature = base64.RawURLEncoding.EncodeToString(ed25519.Sign(key, providerRecordPayload(record)))
 	encoded, err := json.Marshal(record)
 	if err != nil {
