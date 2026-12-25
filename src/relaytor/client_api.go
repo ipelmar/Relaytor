@@ -46,7 +46,7 @@ func (client *Client) directory(ctx context.Context, operation, mailbox string, 
 		return nil, err
 	}
 	defer stream.Close()
-	if operation == "directory-put" || operation == "inbox-put" {
+	if operation == "directory-put" || operation == "inbox-put" || operation == "provider-put" {
 		return nil, readCircuitReady(stream)
 	}
 	var result []byte
