@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+var ErrNoProvidersFound = errors.New("no Bettor-IPFS providers found")
+
 const ProviderRecordLifetime = 24 * time.Hour
 const maximumProvidersPerCID = 128
 
@@ -54,7 +56,7 @@ func (client *Client) FindProviders(ctx context.Context, cid string) ([]Provider
 		return nil, err
 	}
 	if len(encoded) == 0 {
-		return nil, errors.New("no Bettor-IPFS providers found")
+		return nil, ErrNoProvidersFound
 	}
 	var record ProviderRecord
 	if err := json.Unmarshal(encoded, &record); err != nil {
