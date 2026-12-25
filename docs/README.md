@@ -46,7 +46,7 @@ The library requires Bettor primitive API version 3. Older contact-level APIs ar
 ./scripts/test.sh
 ```
 
-Unit tests cover arbitrary bytes, deadlines, cancellation, contact authentication, encrypted records, and lost acknowledgements with duplicate suppression. The cross-project test uses real Kademlia over simulated libp2p links:
+Tests are stored under `tests/testdata/`. The test script maps them into their Go packages with a temporary overlay. Run the script for the full suite; plain `go test ./...` does not include those files. Unit tests cover arbitrary bytes, deadlines, cancellation, contact authentication, encrypted records, and lost acknowledgements with duplicate suppression. The cross-project test uses real Kademlia over simulated libp2p links:
 
 ```sh
 cd ../bettor
