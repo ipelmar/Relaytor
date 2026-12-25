@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 )
 
 func testContactID() ContactID {
@@ -26,8 +25,6 @@ func TestSessionCarriesUnmodifiedBinaryData(t *testing.T) {
 	}
 	defer listener.Close()
 
-	contactID := testContactID()
-	peerID := contactID
 	input := make([]byte, maxFrameBytes*2+73)
 	for index := range input {
 		input[index] = byte(index * 31)
@@ -47,13 +44,13 @@ func TestSessionCarriesUnmodifiedBinaryData(t *testing.T) {
 			serverErrors <- err
 			return
 		}
-		if initial.Version != apiVersion || initial.Action != "ring" || initial.Contact != string(contactID) {
+		if initial.Version != apiVersion || initial.Action != "primitive" {
 			serverErrors <- io.ErrUnexpectedEOF
 			return
 		}
 		encoder := json.NewEncoder(connection)
 		_ = encoder.Encode(event{Version: apiVersion, Type: "waiting", Text: "Building test circuit"})
-		_ = encoder.Encode(event{Version: apiVersion, Type: "connected", Peer: string(peerID)})
+		_ = encoder.Encode(event{Version: apiVersion, Type: "connected", Metadata: json.RawMessage(`{"relay":"fixture"}`)})
 
 		var received []byte
 		for len(received) < len(input) {
@@ -82,19 +79,10 @@ func TestSessionCarriesUnmodifiedBinaryData(t *testing.T) {
 		serverErrors <- nil
 	}()
 
-	var progress []string
 	client := NewClient(socketPath)
-	session, err := client.Call(context.Background(), contactID, SessionOptions{
-		OnProgress: func(text string) { progress = append(progress, text) },
-	})
+	session, _, err := client.openPrimitive(context.Background(), circuitRequest{Operation: "prepare"})
 	if err != nil {
 		t.Fatal(err)
-	}
-	if session.PeerID != peerID {
-		t.Fatalf("peer ID = %q, want %q", session.PeerID, peerID)
-	}
-	if len(progress) != 1 || progress[0] != "Building test circuit" {
-		t.Fatalf("progress = %#v", progress)
 	}
 	if count, err := session.Write(input); err != nil || count != len(input) {
 		t.Fatalf("write returned %d, %v", count, err)
@@ -108,31 +96,6 @@ func TestSessionCarriesUnmodifiedBinaryData(t *testing.T) {
 	}
 	if err := session.Close(); err != nil {
 		t.Fatal(err)
-	}
-}
-
-func TestIncomingWithoutCallReturnsNotFound(t *testing.T) {
-	socketPath := filepath.Join(t.TempDir(), "bettor.sock")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	go func() {
-		connection, err := listener.Accept()
-		if err != nil {
-			return
-		}
-		defer connection.Close()
-		var request request
-		_ = json.NewDecoder(connection).Decode(&request)
-		_ = json.NewEncoder(connection).Encode(event{Version: apiVersion, Type: "waiting"})
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	call, found, err := NewClient(socketPath).Incoming(ctx)
-	if err != nil || found || call != (IncomingCall{}) {
-		t.Fatalf("Incoming returned %#v, %t, %v", call, found, err)
 	}
 }
 

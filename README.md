@@ -1,60 +1,41 @@
 # Relaytor
 
-Relaytor is a Go client library for starting an authenticated byte-stream session through a local [Bettor](https://github.com/ipelmar/Bettor) node. Applications use contact IDs and `net.Conn`; they do not handle circuits, DHT routing, or relay identities.
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
+
+Relaytor is a Go library for private contact-ID connections over [Bettor](https://github.com/ipelmar/Bettor). It prepares receive chains, exchanges encrypted DHT capabilities, authenticates contacts, and maintains standby paths so applications can keep using the same byte stream after route failures.
+
+[Signalator](https://github.com/ipelmar/Signalator) uses it for terminal chat. Other applications can send arbitrary bytes through the same API.
 
 ## Quick start
 
-```sh
-go get github.com/ipelmar/Relaytor
-```
+Run a current Bettor node with mining and discovery enabled, then add the library:
 
-Create a client with the Bettor worker's local socket. The default Bettor socket is `~/.local/share/bettor/control/relaytor.sock`.
+```sh
+go get github.com/ipelmar/Relaytor/src/relaytor
+```
 
 ```go
+import "github.com/ipelmar/Relaytor/src/relaytor"
+
 client := relaytor.NewClient(socketPath)
-
-status, err := client.Status(ctx)
-if err != nil {
-	return err
-}
-fmt.Println("my contact ID:", status.ContactID)
-
-recipientID, err := relaytor.ParseContactID(os.Getenv("CONTACT_ID"))
-if err != nil {
-	return err
-}
-
-session, err := client.Call(ctx, recipientID, relaytor.SessionOptions{
-	OnProgress: func(text string) { log.Println(text) },
-})
-if err != nil {
-	return err
-}
+recipient, err := relaytor.ParseContactID(contactID)
+if err != nil { return err }
+session, err := client.Call(ctx, recipient, relaytor.SessionOptions{})
+if err != nil { return err }
 defer session.Close()
-
-// Session is a bidirectional net.Conn. It carries arbitrary bytes.
-if _, err := session.Write([]byte{0x00, 0xff, '\n'}); err != nil {
-	return err
-}
+_, err = session.Write([]byte{0x00, 0xff, '\n'})
 ```
 
-For incoming calls, poll `Client.Incoming(ctx)`. It returns a private `Invite` and caller ID when a notice is waiting. Pass that invite to `Client.Accept(ctx, invite, options)`. `Client.Listen` supports direct private invites.
+The recipient polls `Incoming` and passes its invitation to `Accept`. `CreateInvite` and `Listen` support private invitations shared separately. Sessions implement `net.Conn` and expose `PathStatus`.
 
-## API boundary
+Requires Bettor's version 3 primitive API. Update both endpoints and relay nodes. Recovery survives circuit failures while both endpoint processes remain alive; it does not persist across process restarts.
 
-Relaytor's public Go API is the application-facing session contract. Bettor remains the network provider: it verifies work identities, discovers peers, builds onion circuits, and transfers raw stream frames through its local socket API. Relaytor applications depend on this module and do not import Bettor internals.
-
-The local protocol is versioned independently from this Go API. Raw streams use bounded base64 encoded frames over Bettor's owner-only Unix socket and expose a standard `net.Conn` to applications. A session is live only while both the application and its Bettor process remain running. This release does not yet promise automatic session resumption or redundant paths.
-
-Contact IDs are stable Relaytor keys and are not libp2p peer IDs. Treat invitations as secrets and share contact IDs over a channel you trust.
+Read the [detailed guide](docs/README.md) for architecture, recovery semantics, identity paths, and tests.
 
 ## Development
 
 ```sh
-go test ./...
-go vet ./...
+./scripts/test.sh
 ```
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+Source is under `src/`; documentation is under `docs/`. Licensed under [MIT](LICENSE).

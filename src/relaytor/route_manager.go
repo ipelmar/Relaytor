@@ -1,0 +1,232 @@
+package relaytor
+
+import (
+	"context"
+	"crypto/hkdf"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"time"
+
+	"github.com/ipelmar/Relaytor/src/internal/protocol"
+)
+
+// routePrimitives is the boundary between session policy and Bettor I/O.
+type routePrimitives interface {
+	PrepareReceiveRoute(context.Context) (*PreparedRoute, error)
+	AttachReceiveRoute(context.Context, ReceiveRoute) (net.Conn, error)
+	directory(context.Context, string, string, []byte) ([]byte, error)
+}
+type sessionRouteManager struct{ primitives routePrimitives }
+
+func laneInvitation(invite protocol.Invite, receiver protocol.ContactID, lane int) protocol.Invite {
+	sender := invite.Sender
+	if sender == receiver {
+		sender = invite.Recipient
+	}
+	secret, _ := hkdf.Key(sha256.New, []byte(invite.Encode()), nil, fmt.Sprintf("relaytor/session/v2/receive/%s/%d", receiver.String(), lane), 32)
+	raw := append(append(append([]byte{}, receiver[:]...), sender[:]...), secret...)
+	result, _ := protocol.ParseInvite("relaytor1-" + base64.RawURLEncoding.EncodeToString(raw))
+	return result
+}
+func (client *Client) startSession(parent context.Context, invite protocol.Invite, options SessionOptions) (*Session, error) {
+	key, err := client.identity()
+	if err != nil {
+		return nil, err
+	}
+	local := protocol.ContactForKey(key)
+	if local != invite.Sender && local != invite.Recipient {
+		return nil, errors.New("invitation does not include local identity")
+	}
+	remote := invite.Sender
+	if remote == local {
+		remote = invite.Recipient
+	}
+	certificate, err := contactCertificate(key)
+	if err != nil {
+		return nil, err
+	}
+	session := newSession(parent, ContactID(remote.String()))
+	manager := &sessionRouteManager{primitives: client}
+	for lane := 0; lane < sessionPathCount; lane++ {
+		inbound := laneInvitation(invite, local, lane)
+		outbound := laneInvitation(invite, remote, lane)
+		go manager.maintainIncoming(session, inbound, certificate)
+		go manager.maintainOutgoing(session, outbound, certificate)
+	}
+	if options.OnProgress != nil {
+		options.OnProgress("Preparing encrypted receive routes and two standby paths")
+	}
+	setup := time.NewTimer(3 * time.Minute)
+	defer setup.Stop()
+	for {
+		session.mu.Lock()
+		incoming, outgoing := 0, 0
+		for _, outbound := range session.paths {
+			if outbound {
+				outgoing++
+			} else {
+				incoming++
+			}
+		}
+		changed := session.changed
+		session.mu.Unlock()
+		if incoming >= sessionPathCount && outgoing >= sessionPathCount {
+			go session.monitorAvailability()
+			return session, nil
+		}
+		select {
+		case <-session.ctx.Done():
+			session.cancel()
+			return nil, session.ctx.Err()
+		case <-setup.C:
+			session.fail(errors.New("session setup timed out"))
+			return nil, errors.New("session setup timed out")
+		case <-changed:
+		}
+	}
+}
+func retryRoute(ctx context.Context) bool {
+	timer := time.NewTimer(time.Second)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+func (manager *sessionRouteManager) maintainIncoming(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+	for session.ctx.Err() == nil {
+		manager.acceptLane(session, invite, certificate)
+		if !retryRoute(session.ctx) {
+			return
+		}
+	}
+}
+func (manager *sessionRouteManager) acceptLane(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+	prepared, err := manager.primitives.PrepareReceiveRoute(session.ctx)
+	if err != nil {
+		return
+	}
+	defer prepared.Close()
+	payload, err := json.Marshal(prepared.Descriptor)
+	if err != nil {
+		return
+	}
+	record, err := invite.SealOffer(payload, time.Now())
+	if err != nil {
+		return
+	}
+	publish, cancel := context.WithTimeout(session.ctx, 15*time.Second)
+	_, err = manager.primitives.directory(publish, "directory-put", invite.Mailbox(), record)
+	cancel()
+	if err != nil {
+		return
+	}
+	prepared.connection.SetReadDeadline(time.Now().Add(80 * time.Second))
+	connection, err := prepared.Accept()
+	if err != nil {
+		return
+	}
+	secured, err := invite.Authenticate(session.ctx, connection, certificate, true)
+	if err != nil {
+		return
+	}
+	path := session.addPath(secured, false)
+	select {
+	case <-path.done:
+	case <-session.ctx.Done():
+		path.close()
+	}
+}
+func (manager *sessionRouteManager) maintainOutgoing(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+	for session.ctx.Err() == nil {
+		lookup, cancel := context.WithTimeout(session.ctx, 15*time.Second)
+		record, err := manager.primitives.directory(lookup, "directory-get", invite.Mailbox(), nil)
+		cancel()
+		if err == nil && len(record) > 0 {
+			payload, err := invite.OpenOffer(record, time.Now())
+			if err == nil {
+				var descriptor ReceiveRoute
+				if json.Unmarshal(payload, &descriptor) == nil && descriptor.Handle != ([32]byte{}) {
+					manager.connectLane(session, invite, certificate, descriptor)
+				}
+			}
+		}
+		if !retryRoute(session.ctx) {
+			return
+		}
+	}
+}
+func (manager *sessionRouteManager) connectLane(session *Session, invite protocol.Invite, certificate tls.Certificate, descriptor ReceiveRoute) {
+	connection, err := manager.primitives.AttachReceiveRoute(session.ctx, descriptor)
+	if err != nil {
+		return
+	}
+	defer connection.Close()
+	secured, err := invite.Authenticate(session.ctx, connection, certificate, false)
+	if err != nil {
+		return
+	}
+	path := session.addPath(secured, true)
+	select {
+	case <-path.done:
+	case <-session.ctx.Done():
+		path.close()
+	}
+}
+func (session *Session) monitorAvailability() {
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	unavailableSince := time.Time{}
+	for {
+		select {
+		case <-session.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		session.mu.Lock()
+		incoming, outgoing := 0, 0
+		for _, outbound := range session.paths {
+			if outbound {
+				outgoing++
+			} else {
+				incoming++
+			}
+		}
+		session.mu.Unlock()
+		if incoming > 0 && outgoing > 0 {
+			unavailableSince = time.Time{}
+			continue
+		}
+		if unavailableSince.IsZero() {
+			unavailableSince = time.Now()
+		}
+		if time.Since(unavailableSince) > 90*time.Second {
+			session.fail(errors.New("Relaytor recovery timed out"))
+			return
+		}
+	}
+}
+
+// PathStatus reports live circuit counts without exposing route descriptors.
+type PathStatus struct{ Incoming, Outgoing int }
+
+func (session *Session) PathStatus() PathStatus {
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	var status PathStatus
+	for _, outbound := range session.paths {
+		if outbound {
+			status.Outgoing++
+		} else {
+			status.Incoming++
+		}
+	}
+	return status
+}
