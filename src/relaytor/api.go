@@ -56,7 +56,7 @@ type IncomingCall struct {
 	Invite Invite
 }
 
-// Client talks to the local Bettor Relaytor API over a Unix socket.
+// Client talks to the local Bettor circuit API over a Unix socket.
 type Client struct {
 	SocketPath   string
 	IdentityPath string

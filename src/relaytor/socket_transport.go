@@ -1,6 +1,4 @@
-// Package relaytor is the stable application-facing client for Relaytor
-// sessions provided by a local Bettor node. Session values are byte streams;
-// applications do not need to know about Bettor circuits or relay paths.
+// Package relaytor manages authenticated contact sessions over Bettor circuit primitives.
 package relaytor
 
 import (
@@ -58,7 +56,7 @@ func (client *Client) dial(ctx context.Context) (net.Conn, error) {
 	}
 	connection, err := (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", client.SocketPath)
 	if err != nil {
-		return nil, fmt.Errorf("connect to Bettor Relaytor API at %s: %w", client.SocketPath, err)
+		return nil, fmt.Errorf("connect to Bettor circuit API at %s: %w", client.SocketPath, err)
 	}
 	managed := &contextConnection{Conn: connection}
 	managed.stop = context.AfterFunc(ctx, func() { _ = connection.Close() })
@@ -91,7 +89,7 @@ func readEvent(reader *bufio.Reader) (event, error) {
 		return value, fmt.Errorf("decode Relaytor API event: %w", err)
 	}
 	if value.Version != apiVersion {
-		return value, fmt.Errorf("Bettor Relaytor API version %d is unsupported; need version %d", value.Version, apiVersion)
+		return value, fmt.Errorf("Bettor circuit API version %d is unsupported; need version %d", value.Version, apiVersion)
 	}
 	if value.Type == "error" {
 		return value, errors.New(value.Text)
@@ -126,7 +124,7 @@ func (client *Client) exchangeAny(ctx context.Context, value request, expected .
 			matched = matched || result.Type == accepted
 		}
 		if !matched {
-			return result, fmt.Errorf("unexpected Bettor Relaytor API event %q", result.Type)
+			return result, fmt.Errorf("unexpected Bettor circuit API event %q", result.Type)
 		}
 		return result, nil
 	}
@@ -163,7 +161,7 @@ func (session *socketStream) Read(output []byte) (int, error) {
 		case "closed":
 			return 0, io.EOF
 		default:
-			return 0, fmt.Errorf("unexpected Bettor Relaytor data event %q", eventValue.Type)
+			return 0, fmt.Errorf("unexpected Bettor circuit data event %q", eventValue.Type)
 		}
 	}
 	n := copy(output, session.buffer)

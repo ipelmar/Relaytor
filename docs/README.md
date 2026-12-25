@@ -34,7 +34,7 @@ Call `Close` for a graceful shutdown before cancelling its context. Close sends 
 
 ## Identity and configuration
 
-The default socket is typically `~/.local/share/bettor/control/relaytor.sock`; pass the expanded absolute path to `NewClient`. The library loads or creates `relaytor.seed` in the node data directory. For a nonstandard socket outside a `control` folder, the seed defaults to the socket's directory. Existing seeds preserve existing contact IDs. Set `Client.IdentityPath` to use a separate file.
+The default socket is typically `~/.local/share/bettor/control/circuits.sock`; pass the expanded absolute path to `NewClient`. The library loads or creates `relaytor.seed` in the node data directory. For a nonstandard socket outside a `control` folder, the seed defaults to the socket's directory. Existing seeds preserve existing contact IDs. Set `Client.IdentityPath` to use a separate file.
 
 New seeds use owner-only permissions and atomic creation. Keep the seed private. The process using Relaytor must have permission to access both its seed and the Bettor Unix socket. Bettor itself no longer needs the contact key.
 
