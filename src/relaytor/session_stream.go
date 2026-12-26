@@ -75,6 +75,12 @@ func (session *Session) Read(output []byte) (int, error) {
 	}
 	session.readMu.Lock()
 	defer session.readMu.Unlock()
+	session.mu.Lock()
+	expired := !session.readDeadline.IsZero() && !time.Now().Before(session.readDeadline)
+	session.mu.Unlock()
+	if expired {
+		return 0, os.ErrDeadlineExceeded
+	}
 	for len(session.readBuffer) == 0 {
 		select {
 		case session.readBuffer = <-session.incoming:
