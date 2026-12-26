@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var ErrNoProvidersFound = errors.New("no Bettor-IPFS providers found")
+var ErrNoProvidersFound = errors.New("no StorTor providers found")
 
 const ProviderRecordLifetime = 24 * time.Hour
 const maximumProvidersPerCID = 128
@@ -27,7 +27,7 @@ type ProviderRecord struct {
 	Signature string     `json:"signature"`
 }
 
-func providerRecordKey(cid string) string { return "/bettor-ipfs/" + cid }
+func providerRecordKey(cid string) string { return "/stortor/" + cid }
 func providerRecordPayload(record ProviderRecord) []byte {
 	record.Signature = ""
 	data, _ := json.Marshal(record)
