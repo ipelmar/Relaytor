@@ -4,7 +4,7 @@
 
 Relaytor is a Go library for private contact-ID connections over [Bettor](https://github.com/ipelmar/Bettor). It prepares receive chains, exchanges encrypted DHT capabilities, authenticates contacts, and maintains standby paths so applications can keep using the same byte stream after route failures.
 
-[Signalator](https://github.com/ipelmar/Signalator) uses it for terminal chat. Other applications can send arbitrary bytes through the same API.
+[Routor](https://github.com/ipelmar/Routor) uses it for terminal chat. [StorTor](https://github.com/ipelmar/Stortor) uses it for content sharing. Other applications can send arbitrary bytes through the same API. Relaytor is a library, not a separate daemon to start.
 
 ## Quick start
 

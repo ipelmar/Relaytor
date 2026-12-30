@@ -6,7 +6,7 @@
 | --- | --- |
 | Bettor | Work identity, peer discovery, onion circuit construction, one-use receive capabilities, record validation, DHT transport |
 | Relaytor | Contact keys, encrypted notices/descriptors, contact TLS, session ordering, acknowledgements, standby paths, recovery |
-| Signalator | Contacts UI, chat input, display, text framing |
+| Routor | Contacts UI, chat input, display, text framing |
 
 `src/relaytor/api.go` defines application types. `client_api.go` implements invitation and call operations. `identity.go` manages contact keys. `circuits.go` and `socket_transport.go` adapt Bettor primitives. `route_manager.go` maintains routes through a small primitive interface. `session_stream.go` owns the application stream and ordering; `session_path.go` owns per-path framing and liveness. `src/internal/protocol/` contains authenticated invitation records and contact TLS. These are packages within one Go module, so users install one dependency.
 
@@ -38,7 +38,7 @@ The default socket is typically `~/.local/share/bettor/control/circuits.sock`; p
 
 New seeds use owner-only permissions and atomic creation. Keep the seed private. The process using Relaytor must have permission to access both its seed and the Bettor Unix socket. Bettor itself no longer needs the contact key.
 
-The library requires Bettor primitive API version 3. Older contact-level APIs are rejected; update Bettor, Relaytor, and Signalator together. The local `connected` event refers only to a circuit; Relaytor authenticates the contact before returning a Session to an application.
+The library requires Bettor primitive API version 3. Older contact-level APIs are rejected; update Bettor, Relaytor, and Routor together. The local `connected` event refers only to a circuit; Relaytor authenticates the contact before returning a Session to an application.
 
 ## Tests
 
@@ -60,3 +60,11 @@ It forces partial and simultaneous complete path loss, verifies continued ordere
 Endpoints communicate by contact ID without exchanging endpoint IP addresses. Each entry relay still sees its direct client's network address, attachment relays observe joined circuits, and observers may correlate traffic. Stable inbox keys reveal the recipient ID to directory relays. Multiple circuits may share relays; route redundancy does not establish relay independence or defeat traffic analysis. This experimental implementation has not received an independent security audit.
 
 The API is a live byte stream. Offline storage, multi-device identity sharing, persistence across restarts, and application message histories are outside its scope.
+
+## Current behavior and next work
+
+Read deadlines apply even when received bytes are buffered; resetting the deadline permits subsequent reads. Frame acknowledgements describe delivery to the remote session queue, not application processing.
+
+The next reliability priorities are session lifecycle notifications for applications, configurable recovery policy, and throughput improvements beyond one unacknowledged frame at a time. Durable session resumption across process restarts would need an explicit persisted protocol design; it is not implemented. Offline message queues belong in applications or a separate service above this live-stream library.
+
+For release verification, exercise interrupted writes, slow readers, all-path loss, Bettor restarts and repeated reconnects. Existing recovery tests cover specific scenarios rather than a guarantee that every network failure is transparent.
