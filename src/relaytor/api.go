@@ -68,4 +68,9 @@ func NewClient(socketPath string) *Client { return &Client{SocketPath: socketPat
 // SessionOptions provides status updates while a call is being established.
 type SessionOptions struct {
 	OnProgress func(string)
+	Recovery   RecoveryOptions
+	SendWindow int
+	// StatePath enables private, durable session checkpoints. Use Resume after restart.
+	StatePath string
+	resume    bool
 }

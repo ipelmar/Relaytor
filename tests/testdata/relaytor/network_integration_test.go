@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -30,12 +31,14 @@ func TestBettorPreparedRoutesAndRecovery(t *testing.T) {
 		session *Session
 		err     error
 	}
+	aliceState := filepath.Join(t.TempDir(), "alice.json")
+	bobState := filepath.Join(t.TempDir(), "bob.json")
 	aliceResult := make(chan result, 1)
 	go func() {
-		session, err := aliceClient.Listen(ctx, invite, SessionOptions{})
+		session, err := aliceClient.Listen(ctx, invite, SessionOptions{StatePath: aliceState})
 		aliceResult <- result{session, err}
 	}()
-	bob, err := bobClient.Accept(ctx, invite, SessionOptions{})
+	bob, err := bobClient.Accept(ctx, invite, SessionOptions{StatePath: bobState})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -106,6 +109,30 @@ func TestBettorPreparedRoutesAndRecovery(t *testing.T) {
 	exchange(alice, bob, 4)
 	exchange(bob, alice, 5)
 	waitReady()
+	// Recreate both endpoint session objects from their private checkpoints.
+	if err := alice.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	go func() {
+		session, err := aliceClient.Resume(ctx, aliceState, SessionOptions{})
+		aliceResult <- result{session, err}
+	}()
+	bob, err = bobClient.Resume(ctx, bobState, SessionOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed := <-aliceResult
+	if resumed.err != nil {
+		t.Fatal(resumed.err)
+	}
+	alice = resumed.session
+	defer alice.Close()
+	defer bob.Close()
+	exchange(alice, bob, 6)
+	exchange(bob, alice, 7)
 	// A consumed descriptor must not attach again.
 	route, err := aliceClient.PrepareReceiveRoute(ctx)
 	if err != nil {

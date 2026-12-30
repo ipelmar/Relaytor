@@ -22,7 +22,15 @@ type Session struct {
 	mu            sync.Mutex
 	changed       chan struct{}
 	paths         map[*sessionPath]bool
-	incoming      chan []byte
+	incoming      [][]byte
+	options       SessionOptions
+	events        chan ConnectionState
+	eventsClosed  bool
+	stopped       chan struct{}
+	lastState     ConnectionState
+	ready         bool
+	checkpoint    *sessionCheckpoint
+	pending       []sessionFrame
 	readMu        sync.Mutex
 	writeMu       sync.Mutex
 	receiveMu     sync.Mutex
@@ -38,11 +46,27 @@ type Session struct {
 
 func newSession(parent context.Context, peer ContactID) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	session := &Session{PeerID: peer, ctx: ctx, cancel: cancel, changed: make(chan struct{}), paths: make(map[*sessionPath]bool), incoming: make(chan []byte, 64), lastConnected: time.Now()}
-	context.AfterFunc(ctx, func() { session.mu.Lock(); session.signal(); session.mu.Unlock() })
+	session := &Session{PeerID: peer, ctx: ctx, cancel: cancel, changed: make(chan struct{}), paths: make(map[*sessionPath]bool), events: make(chan ConnectionState, 1), stopped: make(chan struct{}), lastConnected: time.Now()}
+	session.options, _ = normalizeOptions(SessionOptions{})
+	session.publishStateLocked()
+	context.AfterFunc(ctx, func() {
+		session.mu.Lock()
+		session.signal()
+		session.eventsClosed = true
+		close(session.events)
+		if session.checkpoint != nil {
+			session.checkpoint.release()
+		}
+		session.mu.Unlock()
+		close(session.stopped)
+	})
 	return session
 }
-func (session *Session) signal() { close(session.changed); session.changed = make(chan struct{}) }
+func (session *Session) signal() {
+	close(session.changed)
+	session.changed = make(chan struct{})
+	session.publishStateLocked()
+}
 func (session *Session) fail(err error) {
 	session.mu.Lock()
 	if session.terminal == nil {
@@ -53,7 +77,7 @@ func (session *Session) fail(err error) {
 	session.cancel()
 }
 func (session *Session) addPath(connection net.Conn, outbound bool) *sessionPath {
-	path := &sessionPath{connection: connection, session: session, outbound: outbound, writes: make(chan sessionFrame, 8), done: make(chan struct{})}
+	path := &sessionPath{connection: connection, session: session, outbound: outbound, writes: make(chan sessionFrame, 128), done: make(chan struct{})}
 	session.mu.Lock()
 	session.paths[path] = outbound
 	session.lastConnected = time.Now()
@@ -75,36 +99,39 @@ func (session *Session) Read(output []byte) (int, error) {
 	}
 	session.readMu.Lock()
 	defer session.readMu.Unlock()
-	session.mu.Lock()
-	expired := !session.readDeadline.IsZero() && !time.Now().Before(session.readDeadline)
-	session.mu.Unlock()
-	if expired {
-		return 0, os.ErrDeadlineExceeded
-	}
-	for len(session.readBuffer) == 0 {
-		select {
-		case session.readBuffer = <-session.incoming:
-			continue
-		default:
-		}
+	for {
 		session.mu.Lock()
 		deadline, changed := session.readDeadline, session.changed
-		session.mu.Unlock()
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			session.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
+		if len(session.readBuffer) == 0 && len(session.incoming) > 0 {
+			session.readBuffer = session.incoming[0]
+			session.incoming = session.incoming[1:]
+		}
+		if len(session.readBuffer) > 0 {
+			n := copy(output, session.readBuffer)
+			session.readBuffer = session.readBuffer[n:]
+			err := session.saveLocked()
+			session.signal()
+			session.mu.Unlock()
+			if err != nil {
+				session.fail(err)
+				return 0, err
+			}
+			return n, nil
+		}
+		terminal := session.terminal
+		session.mu.Unlock()
 		timer, stop := deadlineChannel(deadline)
 		select {
-		case session.readBuffer = <-session.incoming:
 		case <-changed:
 		case <-timer:
 			stop()
 			return 0, os.ErrDeadlineExceeded
 		case <-session.ctx.Done():
 			stop()
-			session.mu.Lock()
-			terminal := session.terminal
-			session.mu.Unlock()
 			if terminal != nil {
 				return 0, terminal
 			}
@@ -112,39 +139,56 @@ func (session *Session) Read(output []byte) (int, error) {
 		}
 		stop()
 	}
-	n := copy(output, session.readBuffer)
-	session.readBuffer = session.readBuffer[n:]
-	return n, nil
 }
 func (session *Session) Write(input []byte) (int, error) {
 	session.writeMu.Lock()
 	defer session.writeMu.Unlock()
+	// A restored window must drain before accepting new bytes.
+	if err := session.deliverPending(); err != nil {
+		session.fail(err)
+		return 0, err
+	}
 	written := 0
 	for len(input) > 0 {
-		n := len(input)
-		if n > sessionChunkSize {
-			n = sessionChunkSize
-		}
 		session.mu.Lock()
-		session.sent++
-		sequence := session.sent
+		batchBytes := 0
+		for len(session.pending) < session.options.SendWindow && batchBytes < len(input) {
+			n := min(sessionChunkSize, len(input)-batchBytes)
+			session.sent++
+			session.pending = append(session.pending, sessionFrame{Kind: "data", Sequence: session.sent, Data: append([]byte(nil), input[batchBytes:batchBytes+n]...)})
+			batchBytes += n
+		}
+		err := session.saveLocked()
 		session.mu.Unlock()
-		frame := sessionFrame{Kind: "data", Sequence: sequence, Data: append([]byte(nil), input[:n]...)}
-		if err := session.deliver(frame); err != nil {
+		if err == nil {
+			err = session.deliverPending()
+		}
+		if err != nil {
 			session.fail(err)
 			return written, err
 		}
-		written += n
-		input = input[n:]
+		written += batchBytes
+		input = input[batchBytes:]
 	}
 	return written, nil
 }
-func (session *Session) deliver(frame sessionFrame) error {
-	retry := time.NewTicker(time.Second)
+func (session *Session) deliverPending() error {
+	retry := time.NewTicker(session.options.Recovery.RetransmitInterval)
 	defer retry.Stop()
+	var previous *sessionPath
+	resend := true
 	for {
 		session.mu.Lock()
-		if session.acknowledged >= frame.Sequence {
+		if session.terminal != nil {
+			err := session.terminal
+			session.mu.Unlock()
+			return err
+		}
+		if session.ctx.Err() != nil {
+			session.mu.Unlock()
+			return net.ErrClosed
+		}
+		if len(session.pending) == 0 {
 			session.mu.Unlock()
 			return nil
 		}
@@ -160,18 +204,25 @@ func (session *Session) deliver(frame sessionFrame) error {
 			}
 			session.preferredPath = selected
 		}
-
-		session.mu.Unlock()
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			session.mu.Unlock()
 			return os.ErrDeadlineExceeded
 		}
-		if selected != nil {
-			selected.enqueue(frame)
+		if selected != nil && (resend || selected != previous) {
+			for _, frame := range session.pending {
+				if !selected.enqueue(frame) {
+					break
+				}
+			}
+			previous = selected
+			resend = false
 		}
+		session.mu.Unlock()
 		timer, stop := deadlineChannel(deadline)
 		select {
 		case <-changed:
 		case <-retry.C:
+			resend = true
 		case <-timer:
 			stop()
 			return os.ErrDeadlineExceeded
@@ -183,10 +234,18 @@ func (session *Session) deliver(frame sessionFrame) error {
 	}
 }
 
-// Close ends the logical session. Process restarts cannot resume an in-memory
-// session; callers establish a new session after a restart.
+// Close ends the logical session and marks its checkpoint non-resumable.
+// Use Suspend to preserve an opt-in checkpoint for restart.
 func (session *Session) Close() error {
 	session.mu.Lock()
+	if session.checkpoint != nil {
+		session.checkpoint.closed = true
+		if err := session.saveLocked(); err != nil {
+			session.mu.Unlock()
+			session.fail(err)
+			return err
+		}
+	}
 	for path := range session.paths {
 		path.enqueue(sessionFrame{Kind: "close"})
 	}

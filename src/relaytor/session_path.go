@@ -55,7 +55,7 @@ func (path *sessionPath) run() {
 	go func() {
 		defer close(writerDone)
 		defer path.close()
-		ticker := time.NewTicker(3 * time.Second)
+		ticker := time.NewTicker(path.session.options.Recovery.HeartbeatInterval)
 		defer ticker.Stop()
 		for {
 			var frame sessionFrame
@@ -66,7 +66,7 @@ func (path *sessionPath) run() {
 			case <-ticker.C:
 				frame = sessionFrame{Kind: "ping"}
 			}
-			path.connection.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			path.connection.SetWriteDeadline(time.Now().Add(path.session.options.Recovery.PathTimeout))
 			if err := writeSessionFrame(path.connection, frame); err != nil {
 				return
 			}
@@ -78,7 +78,7 @@ func (path *sessionPath) run() {
 	}()
 	defer func() { path.close(); <-writerDone }()
 	for {
-		path.connection.SetReadDeadline(time.Now().Add(12 * time.Second))
+		path.connection.SetReadDeadline(time.Now().Add(path.session.options.Recovery.PathTimeout))
 		var frame sessionFrame
 		if err := readCircuitFrame(path.connection, &frame); err != nil {
 			return
@@ -93,6 +93,16 @@ func (path *sessionPath) run() {
 			}
 		case "pong":
 		case "close":
+			path.session.mu.Lock()
+			if path.session.checkpoint != nil {
+				path.session.checkpoint.closed = true
+			}
+			saveError := path.session.saveLocked()
+			path.session.mu.Unlock()
+			if saveError != nil {
+				path.session.fail(saveError)
+				return
+			}
 			if !path.enqueue(sessionFrame{Kind: "close-ack"}) {
 				return
 			}
@@ -110,6 +120,15 @@ func (path *sessionPath) run() {
 			}
 			if frame.Sequence > path.session.acknowledged {
 				path.session.acknowledged = frame.Sequence
+				for len(path.session.pending) > 0 && path.session.pending[0].Sequence <= frame.Sequence {
+					path.session.pending = path.session.pending[1:]
+				}
+				if err := path.session.saveLocked(); err != nil {
+					path.session.terminal = err
+					path.session.mu.Unlock()
+					path.session.fail(err)
+					return
+				}
 				path.session.signal()
 			}
 			path.session.mu.Unlock()
@@ -129,20 +148,36 @@ func (path *sessionPath) receive(frame sessionFrame) bool {
 	session := path.session
 	session.receiveMu.Lock()
 	defer session.receiveMu.Unlock()
-	if frame.Sequence > session.received+1 {
-		return false
-	}
-	if frame.Sequence == session.received+1 {
-		select {
-		case session.incoming <- frame.Data:
+	for {
+		session.mu.Lock()
+		if frame.Sequence <= session.received || frame.Sequence > session.received+1 {
+			acknowledged := session.received
+			session.mu.Unlock()
+			return path.enqueue(sessionFrame{Kind: "ack", Sequence: acknowledged})
+		}
+		if len(session.incoming) < 64 {
+			session.incoming = append(session.incoming, frame.Data)
 			session.received = frame.Sequence
+			err := session.saveLocked()
+			session.signal()
+			acknowledged := session.received
+			session.mu.Unlock()
+			if err != nil {
+				session.fail(err)
+				return false
+			}
+			return path.enqueue(sessionFrame{Kind: "ack", Sequence: acknowledged})
+		}
+		changed := session.changed
+		session.mu.Unlock()
+		select {
+		case <-changed:
 		case <-session.ctx.Done():
 			return false
 		case <-path.done:
 			return false
 		}
 	}
-	return path.enqueue(sessionFrame{Kind: "ack", Sequence: session.received})
 }
 func writeSessionFrame(writer io.Writer, value sessionFrame) error {
 	encoded, err := json.Marshal(value)

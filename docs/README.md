@@ -24,13 +24,13 @@ The initial inbox notice is encrypted for the intended contact and expires after
 
 `Call`, `Listen`, and `Accept` wait for three authenticated paths in each direction, with a three-minute setup timeout. One outgoing path carries application data while the other two are ready as standbys. A failure switches traffic to a surviving path; background route managers prepare, publish, and connect replacements.
 
-Frames are bounded to 16 KiB. The sender retains one unacknowledged frame, retries after path failure or a missing acknowledgement, and advances only after acknowledgement. The recipient suppresses duplicates across all paths and queues data in order. Its queue is bounded to 64 frames, so a slow reader causes backpressure. A successful `Write` confirms receipt into the remote session queue, not that the remote application has processed the bytes.
+Frames are bounded to 16 KiB. The sender retains a bounded window of unacknowledged frames, retries after path failure or missing acknowledgements, and advances to the next window after cumulative acknowledgement. The default window is 16 frames (256 KiB); applications can select 1–64. The recipient suppresses duplicates across all paths and queues data in order. Its queue is bounded to 64 frames, so a slow reader causes backpressure. A successful `Write` confirms receipt into the remote session queue, not that the remote application has processed the bytes.
 
 Paths exchange heartbeat frames every three seconds and use bounded I/O deadlines. Complete path loss can recover by publishing and finding fresh descriptors while the same Session remains open. If either direction remains unavailable for 90 seconds, the session fails. `PathStatus` reports current incoming/outgoing counts. Replenishment is a target, not a guarantee when the network lacks healthy relays.
 
 `Session` implements `Read`, `Write`, `Close`, `LocalAddr`, `RemoteAddr`, and deadline methods. Read and write may run concurrently. A write deadline failure terminates the logical session because delivery of its pending frame is uncertain; establish a new session rather than silently skipping data. Read deadlines can be reset without closing the session. Application addresses are contact IDs, not peer IP addresses.
 
-Call `Close` for a graceful shutdown before cancelling its context. Close sends a control message and waits up to one second for acknowledgement. Context cancellation promptly aborts local work. If every route is already broken, graceful close cannot reach the peer; its recovery timeout eventually ends the call. Process restarts lose session state and require a fresh conversation.
+Call `Close` for a graceful shutdown before cancelling its context. Close sends a control message and waits up to one second for acknowledgement. Context cancellation promptly aborts local work. If every route is already broken, graceful close cannot reach the peer; its recovery timeout eventually ends the call. Without StatePath, process restarts lose session state and require a fresh conversation. Opt-in checkpoint recovery is described below.
 
 ## Identity and configuration
 
@@ -59,12 +59,46 @@ It forces partial and simultaneous complete path loss, verifies continued ordere
 
 Endpoints communicate by contact ID without exchanging endpoint IP addresses. Each entry relay still sees its direct client's network address, attachment relays observe joined circuits, and observers may correlate traffic. Stable inbox keys reveal the recipient ID to directory relays. Multiple circuits may share relays; route redundancy does not establish relay independence or defeat traffic analysis. This experimental implementation has not received an independent security audit.
 
-The API is a live byte stream. Offline storage, multi-device identity sharing, persistence across restarts, and application message histories are outside its scope.
+The API is a live byte stream. Offline mailboxes, multi-device identity sharing, and application message histories are outside its scope. Stream checkpoints are opt-in and do not restore application state.
 
 ## Current behavior and next work
 
 Read deadlines apply even when received bytes are buffered; resetting the deadline permits subsequent reads. Frame acknowledgements describe delivery to the remote session queue, not application processing.
 
-The next reliability priorities are session lifecycle notifications for applications, configurable recovery policy, and throughput improvements beyond one unacknowledged frame at a time. Durable session resumption across process restarts would need an explicit persisted protocol design; it is not implemented. Offline message queues belong in applications or a separate service above this live-stream library.
+Session state notifications and configurable recovery policy are implemented. Next work includes further throughput improvements beyond the current bounded-window batches. Durable session resumption is now available through opt-in checkpoints. Offline message queues belong in applications or a separate service above this live-stream library.
 
 For release verification, exercise interrupted writes, slow readers, all-path loss, Bettor restarts and repeated reconnects. Existing recovery tests cover specific scenarios rather than a guarantee that every network failure is transparent.
+
+
+## State events and recovery policy
+
+`Session.Events()` is a single-consumer channel of ConnectionState snapshots with State, Incoming, Outgoing and Error fields. States are connecting, connected (all three paths each way), degraded (both directions available but missing standbys), recovering (a direction unavailable after setup), and closed. The channel retains the latest changed snapshot and closes on cancellation. Intermediate transitions may be coalesced; it is not an audit log. `Session.State()` returns a current snapshot. Setup progress remains available through OnProgress.
+
+SessionOptions.Recovery accepts these zero-default settings:
+
+| Field | Default |
+| --- | --- |
+| SetupTimeout | 3 minutes |
+| RecoveryTimeout | 90 seconds |
+| RouteRetryInterval | 1 second |
+| RetransmitInterval | 1 second |
+| HeartbeatInterval | 3 seconds |
+| PathTimeout | 12 seconds |
+
+Nonzero durations must be between 1 ms and 24 hours, and PathTimeout must exceed HeartbeatInterval. Recovery availability is sampled every second. These settings do not change Bettor's own timeouts or descriptor expiration. Each endpoint chooses its local policy; allow enough recovery time on the still-running peer for a restart.
+
+SendWindow defaults to 16 frames and supports 1–64, each at most 16 KiB. A Write pipelines one bounded batch, retains it until acknowledged, then fills the next batch. It is not an adaptive congestion controller. Retransmission starts from the first unacknowledged frame. Receivers acknowledge the contiguous prefix and suppress duplicates. Existing frame formats are retained. No absolute throughput improvement is promised: route latency, checkpoint I/O and application write sizes matter.
+
+## Checkpoint and resume contract
+
+Set SessionOptions.StatePath to a new private file for each logical session, on each endpoint that needs restart recovery. The library syncs and atomically replaces the checkpoint before sending new data, acknowledging received data, returning consumed bytes, or completing acknowledgement updates. A separate nonblocking file lock prevents two processes from using the same checkpoint. This implementation requires Unix file locking.
+
+The checkpoint contains the private invitation, identity binding, frame counters, unacknowledged outgoing frames, unread incoming frames and the partially consumed read buffer. It is plaintext with owner-only permissions. Keep it private; do not copy an active checkpoint to another machine or restore an older backup into a running conversation. Atomic metadata writes trade disk I/O for durability and can reduce throughput. Ephemeral sessions incur no checkpoint writes.
+
+`Suspend()` saves and stops local activity without sending a logical close. After restart call `client.Resume(ctx, statePath, options)` using the same local contact key. Resume rebuilds authenticated routes from the saved invitation and replays only unacknowledged outgoing frames before accepting new writes. The other endpoint must still have its corresponding state or resume its own checkpoint. If both endpoints restart, both applications must call Resume. This is explicit application startup work, not an OS service that starts itself.
+
+`Close()` and a received logical close mark the checkpoint non-resumable. Context cancellation, route timeout and a process crash leave the last committed state available for explicit resume. Missing, mismatched, unsupported or closed checkpoints are rejected. Do not substitute a fresh session with reset counters for a peer's resumed session.
+
+Bytes already returned by Read belong to the application and are not replayed. A crash after the checkpoint records consumption but before the application commits its own work can lose that work. Conversely, bytes durably submitted by an interrupted Write may still be delivered after Resume even if that Write never returned success. Applications must not blindly resubmit an interrupted payload as new bytes; use application-level message IDs, acknowledgements and durable queues when business-level delivery matters. Routor supplies those semantics separately.
+
+Tests cover sending several frames before the first acknowledgement, bounded window configuration, nonblocking state events, checkpoint ownership, unread-buffer restoration and unacknowledged replay. Bettor's simulated-network fixture also recreates both endpoint session objects from checkpoints and verifies bidirectional traffic through rebuilt circuits. It does not simulate every OS crash or storage failure.

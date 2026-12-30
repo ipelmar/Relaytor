@@ -1,0 +1,191 @@
+package relaytor
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"syscall"
+
+	"github.com/ipelmar/Relaytor/src/internal/protocol"
+)
+
+type sessionCheckpoint struct {
+	path     string
+	lock     *os.File
+	invite   string
+	local    string
+	closed   bool
+	released bool
+}
+type checkpointData struct {
+	Version      int
+	Invite       string
+	Local        string
+	Peer         ContactID
+	Closed       bool
+	Sent         uint64
+	Acknowledged uint64
+	Received     uint64
+	Pending      []sessionFrame
+	Incoming     [][]byte
+	ReadBuffer   []byte
+}
+
+func (checkpoint *sessionCheckpoint) release() {
+	if !checkpoint.released {
+		checkpoint.released = true
+		checkpoint.lock.Close()
+	}
+}
+func (session *Session) saveLocked() error {
+	checkpoint := session.checkpoint
+	if checkpoint == nil {
+		return nil
+	}
+	if checkpoint.released {
+		return errors.New("checkpoint is no longer owned by this session")
+	}
+	data := checkpointData{1, checkpoint.invite, checkpoint.local, session.PeerID, checkpoint.closed, session.sent, session.acknowledged, session.received, session.pending, session.incoming, session.readBuffer}
+	file, err := os.CreateTemp(filepath.Dir(checkpoint.path), ".relaytor-state-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	err = json.NewEncoder(file).Encode(data)
+	if err == nil {
+		err = file.Sync()
+	}
+	closeError := file.Close()
+	if err != nil {
+		return err
+	}
+	if closeError != nil {
+		return closeError
+	}
+	if err = os.Rename(file.Name(), checkpoint.path); err != nil {
+		return err
+	}
+	directory, err := os.Open(filepath.Dir(checkpoint.path))
+	if err != nil {
+		return err
+	}
+	defer directory.Close()
+	return directory.Sync()
+}
+func readCheckpoint(path string) (checkpointData, error) {
+	var data checkpointData
+	info, err := os.Lstat(path)
+	if err != nil {
+		return data, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0077 != 0 {
+		return data, errors.New("checkpoint must be an owner-only regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return data, err
+	}
+	defer file.Close()
+	if err = json.NewDecoder(io.LimitReader(file, 8<<20)).Decode(&data); err != nil {
+		return data, err
+	}
+	if data.Version != 1 || data.Closed {
+		return data, errors.New("checkpoint is closed or has unsupported version")
+	}
+	if data.Acknowledged > data.Sent || data.Sent-data.Acknowledged != uint64(len(data.Pending)) || len(data.Pending) > 64 || len(data.Incoming) > 64 || len(data.ReadBuffer) > sessionChunkSize {
+		return data, errors.New("invalid checkpoint counters")
+	}
+	for index, frame := range data.Pending {
+		if frame.Kind != "data" || frame.Sequence != data.Acknowledged+uint64(index)+1 || len(frame.Data) == 0 || len(frame.Data) > sessionChunkSize {
+			return data, errors.New("invalid checkpoint frame")
+		}
+	}
+	for _, chunk := range data.Incoming {
+		if len(chunk) == 0 || len(chunk) > sessionChunkSize {
+			return data, errors.New("invalid checkpoint receive queue")
+		}
+	}
+	return data, nil
+}
+func (session *Session) openCheckpoint(path, invite, local string, resume bool) error {
+	if path == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return err
+	}
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		return errors.New("session checkpoint already in use")
+	}
+	checkpoint := &sessionCheckpoint{path: path, lock: lock, invite: invite, local: local}
+	session.mu.Lock()
+	defer session.mu.Unlock()
+	if session.ctx.Err() != nil {
+		lock.Close()
+		return session.ctx.Err()
+	}
+	if resume {
+		data, err := readCheckpoint(path)
+		if err != nil {
+			lock.Close()
+			return err
+		}
+		if data.Invite != invite || data.Local != local || data.Peer != session.PeerID {
+			lock.Close()
+			return errors.New("checkpoint identity mismatch")
+		}
+		session.sent = data.Sent
+		session.acknowledged = data.Acknowledged
+		session.received = data.Received
+		session.pending = data.Pending
+		session.incoming = data.Incoming
+		session.readBuffer = data.ReadBuffer
+	} else {
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			lock.Close()
+			return errors.New("checkpoint exists; use Resume or a new path")
+		}
+	}
+	session.checkpoint = checkpoint
+	if err := session.saveLocked(); err != nil {
+		checkpoint.release()
+		session.checkpoint = nil
+		return err
+	}
+	return nil
+}
+
+// Suspend stops routes without closing the logical session checkpoint. Resume
+// reopens it after a restart; the peer must remain alive or resume its own state.
+func (session *Session) Suspend() error {
+	session.mu.Lock()
+	err := session.saveLocked()
+	session.mu.Unlock()
+	session.cancel()
+	<-session.stopped
+	return err
+}
+
+// Resume restores an opt-in checkpoint with the same local contact identity.
+// Bytes already returned by Read are application-owned and are not replayed.
+func (client *Client) Resume(ctx context.Context, path string, options SessionOptions) (*Session, error) {
+	data, err := readCheckpoint(path)
+	if err != nil {
+		return nil, err
+	}
+	invite, err := protocol.ParseInvite(data.Invite)
+	if err != nil {
+		return nil, err
+	}
+	options.StatePath = path
+	options.resume = true
+	return client.startSession(ctx, invite, options)
+}

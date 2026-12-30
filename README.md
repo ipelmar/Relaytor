@@ -28,7 +28,7 @@ _, err = session.Write([]byte{0x00, 0xff, '\n'})
 
 The recipient polls `Incoming` and passes its invitation to `Accept`. `CreateInvite` and `Listen` support private invitations shared separately. Sessions implement `net.Conn` and expose `PathStatus`.
 
-Requires Bettor's version 3 primitive API. Update both endpoints and relay nodes. Recovery survives circuit failures while both endpoint processes remain alive; it does not persist across process restarts.
+Requires Bettor's version 3 primitive API. Update both endpoints and relay nodes. Ordinary sessions recover circuit failures in memory. Opt-in private checkpoints support explicit resume after endpoint restart; applications still own their message history and consumed data.
 
 Read the [detailed guide](docs/README.md) for architecture, recovery semantics, identity paths, and tests.
 
@@ -39,3 +39,21 @@ Read the [detailed guide](docs/README.md) for architecture, recovery semantics, 
 ```
 
 Source is under `src/`; documentation is under `docs/`. Licensed under [MIT](LICENSE).
+
+
+## Session controls and restart recovery
+
+```go
+options := relaytor.SessionOptions{
+    SendWindow: 16, // 16 KiB frames; supported range 1–64
+    Recovery: relaytor.RecoveryOptions{
+        RecoveryTimeout: 5 * time.Minute,
+    },
+    StatePath: "/private/app/session.json", // optional, use a new path per session
+}
+session, err := client.Call(ctx, recipient, options)
+```
+
+Read `session.Events()` for connecting, connected, degraded, recovering and closed snapshots, or call `session.State()`. Slow subscribers receive the latest state without blocking network I/O.
+
+With StatePath enabled, use `session.Suspend()` for planned shutdown and `client.Resume(ctx, path, options)` after restarting. The same contact identity is required. Both endpoints need checkpoints to resume after both restart. `Close()` intentionally ends the session and makes its checkpoint non-resumable. See the [checkpoint contract](docs/README.md#checkpoint-and-resume-contract) before using persistent streams.

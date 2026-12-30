@@ -34,6 +34,10 @@ func laneInvitation(invite protocol.Invite, receiver protocol.ContactID, lane in
 	return result
 }
 func (client *Client) startSession(parent context.Context, invite protocol.Invite, options SessionOptions) (*Session, error) {
+	options, err := normalizeOptions(options)
+	if err != nil {
+		return nil, err
+	}
 	key, err := client.identity()
 	if err != nil {
 		return nil, err
@@ -51,6 +55,13 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 		return nil, err
 	}
 	session := newSession(parent, ContactID(remote.String()))
+	session.mu.Lock()
+	session.options = options
+	session.mu.Unlock()
+	if err := session.openCheckpoint(options.StatePath, invite.Encode(), local.String(), options.resume); err != nil {
+		session.cancel()
+		return nil, err
+	}
 	manager := &sessionRouteManager{primitives: client}
 	for lane := 0; lane < sessionPathCount; lane++ {
 		inbound := laneInvitation(invite, local, lane)
@@ -61,7 +72,7 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 	if options.OnProgress != nil {
 		options.OnProgress("Preparing encrypted receive routes and two standby paths")
 	}
-	setup := time.NewTimer(3 * time.Minute)
+	setup := time.NewTimer(options.Recovery.SetupTimeout)
 	defer setup.Stop()
 	for {
 		session.mu.Lock()
@@ -76,6 +87,17 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 		changed := session.changed
 		session.mu.Unlock()
 		if incoming >= sessionPathCount && outgoing >= sessionPathCount {
+			session.mu.Lock()
+			session.ready = true
+			session.signal()
+			session.mu.Unlock()
+			go func() {
+				session.writeMu.Lock()
+				defer session.writeMu.Unlock()
+				if err := session.deliverPending(); err != nil {
+					session.fail(err)
+				}
+			}()
 			go session.monitorAvailability()
 			return session, nil
 		}
@@ -90,8 +112,8 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 		}
 	}
 }
-func retryRoute(ctx context.Context) bool {
-	timer := time.NewTimer(time.Second)
+func retryRoute(ctx context.Context, interval time.Duration) bool {
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -103,7 +125,7 @@ func retryRoute(ctx context.Context) bool {
 func (manager *sessionRouteManager) maintainIncoming(session *Session, invite protocol.Invite, certificate tls.Certificate) {
 	for session.ctx.Err() == nil {
 		manager.acceptLane(session, invite, certificate)
-		if !retryRoute(session.ctx) {
+		if !retryRoute(session.ctx, session.options.Recovery.RouteRetryInterval) {
 			return
 		}
 	}
@@ -158,7 +180,7 @@ func (manager *sessionRouteManager) maintainOutgoing(session *Session, invite pr
 				}
 			}
 		}
-		if !retryRoute(session.ctx) {
+		if !retryRoute(session.ctx, session.options.Recovery.RouteRetryInterval) {
 			return
 		}
 	}
@@ -207,7 +229,7 @@ func (session *Session) monitorAvailability() {
 		if unavailableSince.IsZero() {
 			unavailableSince = time.Now()
 		}
-		if time.Since(unavailableSince) > 90*time.Second {
+		if time.Since(unavailableSince) > session.options.Recovery.RecoveryTimeout {
 			session.fail(errors.New("Relaytor recovery timed out"))
 			return
 		}
