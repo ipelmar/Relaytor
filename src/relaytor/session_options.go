@@ -34,6 +34,12 @@ func normalizeOptions(options SessionOptions) (SessionOptions, error) {
 	if options.SendWindow < 1 || options.SendWindow > 64 {
 		return options, errors.New("send window must be between 1 and 64 frames")
 	}
+	if options.MinimumPathsPerDirection == 0 {
+		options.MinimumPathsPerDirection = sessionPathCount
+	}
+	if options.MinimumPathsPerDirection < 1 || options.MinimumPathsPerDirection > sessionPathCount {
+		return options, errors.New("minimum paths per direction must be between 1 and 3")
+	}
 	return options, nil
 }
 

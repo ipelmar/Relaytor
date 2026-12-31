@@ -74,23 +74,20 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 	}
 	setup := time.NewTimer(options.Recovery.SetupTimeout)
 	defer setup.Stop()
+	minimum := options.MinimumPathsPerDirection
+	previous := PathStatus{Incoming: -1, Outgoing: -1}
 	for {
 		session.mu.Lock()
-		incoming, outgoing := 0, 0
-		for _, outbound := range session.paths {
-			if outbound {
-				outgoing++
-			} else {
-				incoming++
-			}
-		}
+		state := session.stateLocked()
+		incoming, outgoing := state.Incoming, state.Outgoing
 		changed := session.changed
-		session.mu.Unlock()
-		if incoming >= sessionPathCount && outgoing >= sessionPathCount {
-			session.mu.Lock()
+		ready := incoming >= minimum && outgoing >= minimum && session.ctx.Err() == nil && session.terminal == nil
+		if ready {
 			session.ready = true
 			session.signal()
-			session.mu.Unlock()
+		}
+		session.mu.Unlock()
+		if ready {
 			go func() {
 				session.writeMu.Lock()
 				defer session.writeMu.Unlock()
@@ -101,13 +98,19 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 			go session.monitorAvailability()
 			return session, nil
 		}
+		progress := PathStatus{Incoming: incoming, Outgoing: outgoing}
+		if options.OnProgress != nil && progress != previous {
+			options.OnProgress(fmt.Sprintf("Establishing routes: %d incoming, %d outgoing (need %d each)", incoming, outgoing, minimum))
+			previous = progress
+		}
 		select {
 		case <-session.ctx.Done():
 			session.cancel()
 			return nil, session.ctx.Err()
 		case <-setup.C:
-			session.fail(errors.New("session setup timed out"))
-			return nil, errors.New("session setup timed out")
+			err := fmt.Errorf("call timed out with %d incoming and %d outgoing routes; make sure the other person accepted the call", incoming, outgoing)
+			session.fail(err)
+			return nil, err
 		case <-changed:
 		}
 	}

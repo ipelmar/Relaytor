@@ -70,6 +70,8 @@ type SessionOptions struct {
 	OnProgress func(string)
 	Recovery   RecoveryOptions
 	SendWindow int
+	// MinimumPathsPerDirection controls when setup returns. Zero waits for all three paths.
+	MinimumPathsPerDirection int
 	// StatePath enables private, durable session checkpoints. Use Resume after restart.
 	StatePath string
 	resume    bool
