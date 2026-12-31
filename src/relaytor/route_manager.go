@@ -2,6 +2,7 @@ package relaytor
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/hkdf"
 	"crypto/sha256"
 	"crypto/tls"
@@ -34,13 +35,29 @@ func laneInvitation(invite protocol.Invite, receiver protocol.ContactID, lane in
 	return result
 }
 func (client *Client) startSession(parent context.Context, invite protocol.Invite, options SessionOptions) (*Session, error) {
+	return client.startSessionBefore(parent, invite, options, time.Time{}, nil)
+}
+
+func (client *Client) startSessionBefore(parent context.Context, invite protocol.Invite, options SessionOptions, deadline time.Time, key ed25519.PrivateKey) (*Session, error) {
+
 	options, err := normalizeOptions(options)
 	if err != nil {
 		return nil, err
 	}
-	key, err := client.identity()
-	if err != nil {
+	if deadline.IsZero() {
+		deadline = time.Now().Add(options.Recovery.SetupTimeout)
+	}
+	if err := parent.Err(); err != nil {
 		return nil, err
+	}
+	if !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
+	}
+	if key == nil {
+		key, err = client.identity()
+		if err != nil {
+			return nil, err
+		}
 	}
 	local := protocol.ContactForKey(key)
 	if local != invite.Sender && local != invite.Recipient {
@@ -72,7 +89,7 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 	if options.OnProgress != nil {
 		options.OnProgress("Preparing encrypted receive routes and two standby paths")
 	}
-	setup := time.NewTimer(options.Recovery.SetupTimeout)
+	setup := time.NewTimer(time.Until(deadline))
 	defer setup.Stop()
 	minimum := options.MinimumPathsPerDirection
 	previous := PathStatus{Incoming: -1, Outgoing: -1}
@@ -81,7 +98,7 @@ func (client *Client) startSession(parent context.Context, invite protocol.Invit
 		state := session.stateLocked()
 		incoming, outgoing := state.Incoming, state.Outgoing
 		changed := session.changed
-		ready := incoming >= minimum && outgoing >= minimum && session.ctx.Err() == nil && session.terminal == nil
+		ready := incoming >= minimum && outgoing >= minimum && session.ctx.Err() == nil && session.terminal == nil && time.Now().Before(deadline)
 		if ready {
 			session.ready = true
 			session.signal()

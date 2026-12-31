@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"testing"
@@ -133,5 +134,30 @@ func TestRecoveryHonorsSubsecondTimeout(t *testing.T) {
 		}
 	case <-time.After(700 * time.Millisecond):
 		t.Fatal("recovery exceeded its configured timeout")
+	}
+}
+
+func TestBlockedWriteReportsPeerTermination(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	session := newSession(ctx, "peer")
+	result := make(chan error, 1)
+	go func() { _, err := session.Write([]byte("pending")); result <- err }()
+	for {
+		session.mu.Lock()
+		pending := len(session.pending)
+		session.mu.Unlock()
+		if pending > 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("write did not start")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	session.fail(io.EOF)
+	if err := <-result; !errors.Is(err, io.EOF) {
+		t.Fatalf("got %v", err)
 	}
 }

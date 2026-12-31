@@ -71,11 +71,15 @@ func (client *Client) Incoming(ctx context.Context) (IncomingCall, bool, error) 
 	return IncomingCall{Caller: ContactID(invite.Sender.String()), Invite: Invite(invite.Encode())}, true, nil
 }
 func (client *Client) Call(ctx context.Context, recipient ContactID, options SessionOptions) (*Session, error) {
-	encoded, err := client.CreateInvite(ctx, recipient)
+	options, err := normalizeOptions(options)
 	if err != nil {
 		return nil, err
 	}
-	invite, err := protocol.ParseInvite(string(encoded))
+	deadline := time.Now().Add(options.Recovery.SetupTimeout)
+	publish, stopPublish := context.WithDeadline(ctx, deadline)
+	defer stopPublish()
+
+	remote, err := protocol.ParseContactID(string(recipient))
 	if err != nil {
 		return nil, err
 	}
@@ -83,17 +87,21 @@ func (client *Client) Call(ctx context.Context, recipient ContactID, options Ses
 	if err != nil {
 		return nil, err
 	}
+	invite, err := protocol.NewInvite(protocol.ContactForKey(key), remote)
+	if err != nil {
+		return nil, err
+	}
 	record, err := protocol.SealIncomingCall(invite, key, time.Now())
 	if err != nil {
 		return nil, err
 	}
-	if _, err := client.directory(ctx, "inbox-put", protocol.InboxMailbox(invite.Recipient), record); err != nil {
+	if _, err := client.directory(publish, "inbox-put", protocol.InboxMailbox(invite.Recipient), record); err != nil {
 		return nil, err
 	}
 	if options.OnProgress != nil {
 		options.OnProgress("Incoming call published through Bettor")
 	}
-	return client.startSession(ctx, invite, options)
+	return client.startSessionBefore(ctx, invite, options, deadline, key)
 }
 func (client *Client) Accept(ctx context.Context, encoded Invite, options SessionOptions) (*Session, error) {
 	invite, err := protocol.ParseInvite(string(encoded))
@@ -107,7 +115,7 @@ func (client *Client) Accept(ctx context.Context, encoded Invite, options Sessio
 	if protocol.ContactForKey(key) != invite.Recipient {
 		return nil, errors.New("invite belongs to another recipient")
 	}
-	return client.startSession(ctx, invite, options)
+	return client.startSessionBefore(ctx, invite, options, time.Time{}, key)
 }
 func (client *Client) Listen(ctx context.Context, encoded Invite, options SessionOptions) (*Session, error) {
 	invite, err := protocol.ParseInvite(string(encoded))
@@ -121,5 +129,5 @@ func (client *Client) Listen(ctx context.Context, encoded Invite, options Sessio
 	if protocol.ContactForKey(key) != invite.Sender {
 		return nil, errors.New("invite belongs to another sender")
 	}
-	return client.startSession(ctx, invite, options)
+	return client.startSessionBefore(ctx, invite, options, time.Time{}, key)
 }

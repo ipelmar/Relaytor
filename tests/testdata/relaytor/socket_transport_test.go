@@ -163,3 +163,48 @@ func TestSocketDeadlineAppliesToBufferedBytes(t *testing.T) {
 		t.Fatalf("%q %v", output, err)
 	}
 }
+
+func TestCallRejectsInvalidOptionsBeforeCreatingIdentity(t *testing.T) {
+	dir, err := os.MkdirTemp("", "relaytor-invalid-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	client := NewClient(filepath.Join(dir, "missing.sock"))
+	_, err = client.Call(context.Background(), testContactID(), SessionOptions{SendWindow: 65})
+	if err == nil || !strings.Contains(err.Error(), "send window") {
+		t.Fatalf("Call returned %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "relaytor.seed")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("Call touched identity: %v", err)
+	}
+}
+
+func TestCallSetupTimeoutIncludesSlowInboxPublication(t *testing.T) {
+	dir, err := os.MkdirTemp("", "relaytor-timeout-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	path := filepath.Join(dir, "bettor.sock")
+	listener, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		connection, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer connection.Close()
+		_, _ = io.Copy(io.Discard, connection)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err = NewClient(path).Call(ctx, testContactID(), SessionOptions{Recovery: RecoveryOptions{SetupTimeout: 50 * time.Millisecond}})
+	if err == nil || time.Since(started) > time.Second {
+		t.Fatalf("unresponsive inbox returned %v after %s", err, time.Since(started))
+	}
+}

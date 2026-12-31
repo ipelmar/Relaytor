@@ -237,6 +237,12 @@ func (session *Session) deliverPending() error {
 			return os.ErrDeadlineExceeded
 		case <-session.ctx.Done():
 			stop()
+			session.mu.Lock()
+			err := session.terminal
+			session.mu.Unlock()
+			if err != nil {
+				return err
+			}
 			return net.ErrClosed
 		}
 		stop()
@@ -247,6 +253,10 @@ func (session *Session) deliverPending() error {
 // Use Suspend to preserve an opt-in checkpoint for restart.
 func (session *Session) Close() error {
 	session.mu.Lock()
+	if session.checkpoint != nil && session.checkpoint.closed && session.checkpoint.released {
+		session.mu.Unlock()
+		return nil
+	}
 	if session.checkpoint != nil {
 		session.checkpoint.closed = true
 		if err := session.saveLocked(); err != nil {

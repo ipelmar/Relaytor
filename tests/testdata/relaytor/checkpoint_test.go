@@ -143,3 +143,18 @@ func TestRepeatedSuspendLeavesCheckpointResumable(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCloseIsIdempotentAfterCheckpointRelease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	session := newSession(context.Background(), "peer")
+	if err := session.openCheckpoint(path, "invite", "local", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	<-session.stopped
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
