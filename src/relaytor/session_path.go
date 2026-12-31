@@ -1,6 +1,7 @@
 package relaytor
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -56,6 +57,7 @@ func (path *sessionPath) run() {
 	go func() {
 		defer close(writerDone)
 		defer path.close()
+		var encoder sessionFrameEncoder
 		ticker := time.NewTicker(path.session.options.Recovery.HeartbeatInterval)
 		defer ticker.Stop()
 		for {
@@ -68,7 +70,7 @@ func (path *sessionPath) run() {
 				frame = sessionFrame{Kind: "ping"}
 			}
 			path.connection.SetWriteDeadline(time.Now().Add(path.session.options.Recovery.PathTimeout))
-			if err := writeSessionFrame(path.connection, frame); err != nil {
+			if err := encoder.write(path.connection, frame); err != nil {
 				return
 			}
 			if frame.Kind == "close-ack" {
@@ -78,10 +80,11 @@ func (path *sessionPath) run() {
 		}
 	}()
 	defer func() { path.close(); <-writerDone }()
+	var reader frameReader
 	for {
 		path.connection.SetReadDeadline(time.Now().Add(path.session.options.Recovery.PathTimeout))
 		var frame sessionFrame
-		if err := readCircuitFrame(path.connection, &frame); err != nil {
+		if err := reader.read(path.connection, &frame); err != nil {
 			return
 		}
 		if len(frame.Data) > sessionChunkSize {
@@ -183,12 +186,28 @@ func (path *sessionPath) receive(frame sessionFrame) bool {
 	}
 }
 func writeSessionFrame(writer io.Writer, value sessionFrame) error {
-	encoded, err := json.Marshal(value)
-	if err != nil {
+	var encoder sessionFrameEncoder
+	return encoder.write(writer, value)
+}
+
+type sessionFrameEncoder struct {
+	buffer  bytes.Buffer
+	encoder *json.Encoder
+}
+
+func (frame *sessionFrameEncoder) write(writer io.Writer, value sessionFrame) error {
+	if frame.encoder == nil {
+		frame.encoder = json.NewEncoder(&frame.buffer)
+	}
+	frame.buffer.Reset()
+	var prefix [4]byte
+	frame.buffer.Write(prefix[:])
+	if err := frame.encoder.Encode(value); err != nil {
 		return err
 	}
-	packet := binary.BigEndian.AppendUint32(nil, uint32(len(encoded)))
-	packet = append(packet, encoded...)
+	packet := frame.buffer.Bytes()
+	packet = packet[:len(packet)-1] // Preserve the existing wire encoding without the encoder's newline.
+	binary.BigEndian.PutUint32(packet[:4], uint32(len(packet)-4))
 	for len(packet) > 0 {
 		n, err := writer.Write(packet)
 		if err != nil {

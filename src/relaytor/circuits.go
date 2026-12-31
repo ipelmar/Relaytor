@@ -132,17 +132,30 @@ func readCircuitReady(reader io.Reader) error {
 	return nil
 }
 func readCircuitFrame(reader io.Reader, target any) error {
-	var prefix [4]byte
-	if _, err := io.ReadFull(reader, prefix[:]); err != nil {
+	var frame frameReader
+	return frame.read(reader, target)
+}
+
+type frameReader struct {
+	prefix  [4]byte
+	payload []byte
+}
+
+func (frame *frameReader) read(reader io.Reader, target any) error {
+	if _, err := io.ReadFull(reader, frame.prefix[:]); err != nil {
 		return err
 	}
-	length := binary.BigEndian.Uint32(prefix[:])
+	length := binary.BigEndian.Uint32(frame.prefix[:])
 	if length > 128<<10 {
 		return errors.New("oversized circuit frame")
 	}
-	data := make([]byte, int(length))
-	if _, err := io.ReadFull(reader, data); err != nil {
+	if cap(frame.payload) < int(length) {
+		frame.payload = make([]byte, int(length))
+	} else {
+		frame.payload = frame.payload[:length]
+	}
+	if _, err := io.ReadFull(reader, frame.payload); err != nil {
 		return err
 	}
-	return json.Unmarshal(data, target)
+	return json.Unmarshal(frame.payload, target)
 }
