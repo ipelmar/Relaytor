@@ -253,13 +253,19 @@ func (session *Session) deliverPending() error {
 // Use Suspend to preserve an opt-in checkpoint for restart.
 func (session *Session) Close() error {
 	session.mu.Lock()
-	if session.checkpoint != nil && session.checkpoint.closed && session.checkpoint.released {
-		session.mu.Unlock()
-		return nil
-	}
-	if session.checkpoint != nil {
-		session.checkpoint.closed = true
+	if checkpoint := session.checkpoint; checkpoint != nil {
+		if checkpoint.released {
+			closed := checkpoint.closed
+			session.mu.Unlock()
+			if closed {
+				return nil
+			}
+			return net.ErrClosed
+		}
+		wasClosed := checkpoint.closed
+		checkpoint.closed = true
 		if err := session.saveLocked(); err != nil {
+			checkpoint.closed = wasClosed
 			session.mu.Unlock()
 			session.fail(err)
 			return err

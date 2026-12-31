@@ -158,3 +158,22 @@ func TestCloseIsIdempotentAfterCheckpointRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestClosingSuspendedSessionCannotClaimCheckpointWasClosed(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	session := newSession(context.Background(), "peer")
+	if err := session.openCheckpoint(path, "invite", "local", false); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Suspend(); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := session.Close(); err == nil {
+			t.Fatal("Close reported that a released checkpoint was closed")
+		}
+	}
+	if _, err := readCheckpoint(path); err != nil {
+		t.Fatal(err)
+	}
+}
