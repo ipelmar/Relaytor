@@ -19,7 +19,7 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 	defer session.readMu.Unlock()
 	for {
 		session.mu.Lock()
-		deadline, changed := session.readDeadline, session.changed
+		deadline := session.readDeadline
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			session.mu.Unlock()
 			return os.ErrDeadlineExceeded
@@ -46,9 +46,13 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 		// for the remaining frames while keeping the whole line replayable.
 		if !complete && len(line) < maximum && len(session.incoming) > 0 {
 			session.readBuffer = line
-			session.incoming = nil
+			clear(session.incoming)
+			session.incoming = session.incoming[:0]
 			session.signal()
-			changed = session.changed
+		}
+		var changed <-chan struct{}
+		if !complete && len(line) < maximum {
+			changed = session.waitChannel()
 		}
 		session.mu.Unlock()
 		if complete {
@@ -59,11 +63,10 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 			remaining := len(line)
 			for remaining > 0 {
 				if len(session.readBuffer) == 0 {
-					session.readBuffer = session.incoming[0]
-					session.incoming = session.incoming[1:]
+					session.dequeueIncoming()
 				}
 				consumed := min(remaining, len(session.readBuffer))
-				session.readBuffer = session.readBuffer[consumed:]
+				session.consumeReadBuffer(consumed)
 				remaining -= consumed
 			}
 			err := session.saveReadLocked()

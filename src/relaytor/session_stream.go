@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"slices"
 	"sync"
 	"time"
 )
@@ -21,6 +22,7 @@ type Session struct {
 	cancel        context.CancelFunc
 	mu            sync.Mutex
 	changed       chan struct{}
+	stateChanged  chan struct{}
 	paths         map[*sessionPath]bool
 	incoming      [][]byte
 	options       SessionOptions
@@ -46,12 +48,12 @@ type Session struct {
 
 func newSession(parent context.Context, peer ContactID) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	session := &Session{PeerID: peer, ctx: ctx, cancel: cancel, changed: make(chan struct{}), paths: make(map[*sessionPath]bool), events: make(chan ConnectionState, 1), stopped: make(chan struct{}), lastConnected: time.Now()}
+	session := &Session{PeerID: peer, ctx: ctx, cancel: cancel, paths: make(map[*sessionPath]bool), events: make(chan ConnectionState, 1), stopped: make(chan struct{}), lastConnected: time.Now()}
 	session.options, _ = normalizeOptions(SessionOptions{})
 	session.publishStateLocked()
 	context.AfterFunc(ctx, func() {
 		session.mu.Lock()
-		session.signal()
+		session.signalState()
 		session.eventsClosed = true
 		close(session.events)
 		if session.checkpoint != nil {
@@ -62,17 +64,48 @@ func newSession(parent context.Context, peer ContactID) *Session {
 	})
 	return session
 }
+
+// Both helpers are called with session.mu held.
+func (session *Session) waitChannel() <-chan struct{} {
+	if session.changed == nil {
+		session.changed = make(chan struct{})
+	}
+	return session.changed
+}
+
 func (session *Session) signal() {
-	close(session.changed)
-	session.changed = make(chan struct{})
+	if session.changed != nil {
+		close(session.changed)
+		session.changed = nil
+	}
+}
+
+func (session *Session) waitStateChannel() <-chan struct{} {
+	if session.stateChanged == nil {
+		session.stateChanged = make(chan struct{})
+	}
+	return session.stateChanged
+}
+
+func (session *Session) signalState() {
+	session.signal()
+	if session.stateChanged != nil {
+		close(session.stateChanged)
+		session.stateChanged = nil
+	}
 	session.publishStateLocked()
+}
+
+func (session *Session) dequeueIncoming() {
+	session.readBuffer = session.incoming[0]
+	session.incoming = slices.Delete(session.incoming, 0, 1)
 }
 func (session *Session) fail(err error) {
 	session.mu.Lock()
 	if session.terminal == nil {
 		session.terminal = err
 	}
-	session.signal()
+	session.signalState()
 	session.mu.Unlock()
 	session.cancel()
 }
@@ -81,11 +114,19 @@ func (session *Session) addPath(connection net.Conn, outbound bool) *sessionPath
 	session.mu.Lock()
 	session.paths[path] = outbound
 	session.lastConnected = time.Now()
-	session.signal()
+	session.signalState()
 	session.mu.Unlock()
 	go path.run()
 	return path
 }
+func (session *Session) consumeReadBuffer(size int) {
+	if size == len(session.readBuffer) {
+		session.readBuffer = nil
+	} else {
+		session.readBuffer = session.readBuffer[size:]
+	}
+}
+
 func deadlineChannel(deadline time.Time) (<-chan time.Time, func()) {
 	if deadline.IsZero() {
 		return nil, func() {}
@@ -101,18 +142,17 @@ func (session *Session) Read(output []byte) (int, error) {
 	defer session.readMu.Unlock()
 	for {
 		session.mu.Lock()
-		deadline, changed := session.readDeadline, session.changed
+		deadline := session.readDeadline
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			session.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		if len(session.readBuffer) == 0 && len(session.incoming) > 0 {
-			session.readBuffer = session.incoming[0]
-			session.incoming = session.incoming[1:]
+			session.dequeueIncoming()
 		}
 		if len(session.readBuffer) > 0 {
 			n := copy(output, session.readBuffer)
-			session.readBuffer = session.readBuffer[n:]
+			session.consumeReadBuffer(n)
 			err := session.saveReadLocked()
 			session.signal()
 			session.mu.Unlock()
@@ -122,6 +162,7 @@ func (session *Session) Read(output []byte) (int, error) {
 			}
 			return n, nil
 		}
+		changed := session.waitChannel()
 		session.mu.Unlock()
 		timer, stop := deadlineChannel(deadline)
 		select {
@@ -208,7 +249,7 @@ func (session *Session) deliverPending() error {
 		if retry == nil {
 			retry = time.NewTicker(session.options.Recovery.RetransmitInterval)
 		}
-		deadline, changed := session.writeDeadline, session.changed
+		deadline, changed := session.writeDeadline, session.waitChannel()
 		selected := session.preferredPath
 		if selected == nil || !session.paths[selected] {
 			selected = nil

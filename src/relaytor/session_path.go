@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"net"
+	"slices"
 	"sync"
 	"time"
 )
@@ -30,7 +31,7 @@ func (path *sessionPath) close() {
 		path.connection.Close()
 		path.session.mu.Lock()
 		delete(path.session.paths, path)
-		path.session.signal()
+		path.session.signalState()
 		path.session.mu.Unlock()
 	})
 }
@@ -120,9 +121,11 @@ func (path *sessionPath) run() {
 			}
 			if frame.Sequence > path.session.acknowledged {
 				path.session.acknowledged = frame.Sequence
-				for len(path.session.pending) > 0 && path.session.pending[0].Sequence <= frame.Sequence {
-					path.session.pending = path.session.pending[1:]
+				consumed := 0
+				for consumed < len(path.session.pending) && path.session.pending[consumed].Sequence <= frame.Sequence {
+					consumed++
 				}
+				path.session.pending = slices.Delete(path.session.pending, 0, consumed)
 				if err := path.session.saveLocked(); err != nil {
 					path.session.terminal = err
 					path.session.mu.Unlock()
@@ -168,7 +171,7 @@ func (path *sessionPath) receive(frame sessionFrame) bool {
 			}
 			return path.enqueue(sessionFrame{Kind: "ack", Sequence: acknowledged})
 		}
-		changed := session.changed
+		changed := session.waitChannel()
 		session.mu.Unlock()
 		select {
 		case <-changed:

@@ -97,11 +97,11 @@ func (client *Client) startSessionBefore(parent context.Context, invite protocol
 		session.mu.Lock()
 		state := session.stateLocked()
 		incoming, outgoing := state.Incoming, state.Outgoing
-		changed := session.changed
+		changed := session.waitStateChannel()
 		ready := incoming >= minimum && outgoing >= minimum && session.ctx.Err() == nil && session.terminal == nil && time.Now().Before(deadline)
 		if ready {
 			session.ready = true
-			session.signal()
+			session.signalState()
 		}
 		session.mu.Unlock()
 		if ready {
@@ -227,7 +227,7 @@ func (session *Session) monitorAvailability() {
 	for {
 		session.mu.Lock()
 		state := session.stateLocked()
-		changed := session.changed
+		changed := session.waitStateChannel()
 		session.mu.Unlock()
 		var deadline time.Time
 		if state.Incoming > 0 && state.Outgoing > 0 {
