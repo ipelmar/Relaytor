@@ -161,4 +161,38 @@ func TestBettorPreparedRoutesAndRecovery(t *testing.T) {
 		connection.Close()
 		t.Fatal("reused receive capability")
 	}
+	if err := alice.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := bob.Close(); err != nil {
+		t.Fatal(err)
+	}
+	leanInvite, err := aliceClient.CreateInvite(ctx, bobStatus.ContactID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lean := SessionOptions{PathsPerDirection: 1}
+	go func() {
+		session, err := aliceClient.Listen(ctx, leanInvite, lean)
+		aliceResult <- result{session, err}
+	}()
+	leanBob, err := bobClient.Accept(ctx, leanInvite, lean)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer leanBob.Close()
+	leanAlice := <-aliceResult
+	if leanAlice.err != nil {
+		t.Fatal(leanAlice.err)
+	}
+	defer leanAlice.session.Close()
+	exchange(leanAlice.session, leanBob, 8)
+	exchange(leanBob, leanAlice.session, 9)
+	for _, session := range []*Session{leanAlice.session, leanBob} {
+		status := session.State()
+		if status.State != "connected" || status.Incoming != 1 || status.Outgoing != 1 {
+			t.Fatalf("unexpected lean path status: %+v", status)
+		}
+	}
+
 }

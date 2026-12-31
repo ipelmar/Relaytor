@@ -80,14 +80,14 @@ func (client *Client) startSessionBefore(parent context.Context, invite protocol
 		return nil, err
 	}
 	manager := &sessionRouteManager{primitives: client}
-	for lane := 0; lane < sessionPathCount; lane++ {
+	for lane := 0; lane < options.PathsPerDirection; lane++ {
 		inbound := laneInvitation(invite, local, lane)
 		outbound := laneInvitation(invite, remote, lane)
 		go manager.maintainIncoming(session, inbound, certificate)
 		go manager.maintainOutgoing(session, outbound, certificate)
 	}
 	if options.OnProgress != nil {
-		options.OnProgress("Preparing encrypted receive routes and two standby paths")
+		options.OnProgress(fmt.Sprintf("Preparing encrypted receive routes (%d per direction)", options.PathsPerDirection))
 	}
 	setup := time.NewTimer(time.Until(deadline))
 	defer setup.Stop()

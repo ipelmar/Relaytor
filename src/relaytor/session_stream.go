@@ -182,8 +182,12 @@ func (session *Session) Write(input []byte) (int, error) {
 	return written, nil
 }
 func (session *Session) deliverPending() error {
-	retry := time.NewTicker(session.options.Recovery.RetransmitInterval)
-	defer retry.Stop()
+	var retry *time.Ticker
+	defer func() {
+		if retry != nil {
+			retry.Stop()
+		}
+	}()
 	var previous *sessionPath
 	resend := true
 	for {
@@ -200,6 +204,9 @@ func (session *Session) deliverPending() error {
 		if len(session.pending) == 0 {
 			session.mu.Unlock()
 			return nil
+		}
+		if retry == nil {
+			retry = time.NewTicker(session.options.Recovery.RetransmitInterval)
 		}
 		deadline, changed := session.writeDeadline, session.changed
 		selected := session.preferredPath

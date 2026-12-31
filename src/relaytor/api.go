@@ -72,6 +72,9 @@ type SessionOptions struct {
 	SendWindow int
 	// MinimumPathsPerDirection controls when setup returns. Zero waits for all three paths.
 	MinimumPathsPerDirection int
+	// PathsPerDirection sets the number of maintained paths. Zero uses three.
+	// Configure the same value on both endpoints for reduced resource use.
+	PathsPerDirection int
 	// StatePath enables private, durable session checkpoints. Use Resume after restart.
 	StatePath string
 	resume    bool

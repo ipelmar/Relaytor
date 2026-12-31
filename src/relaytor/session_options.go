@@ -34,11 +34,17 @@ func normalizeOptions(options SessionOptions) (SessionOptions, error) {
 	if options.SendWindow < 1 || options.SendWindow > 64 {
 		return options, errors.New("send window must be between 1 and 64 frames")
 	}
-	if options.MinimumPathsPerDirection == 0 {
-		options.MinimumPathsPerDirection = sessionPathCount
+	if options.PathsPerDirection == 0 {
+		options.PathsPerDirection = sessionPathCount
 	}
-	if options.MinimumPathsPerDirection < 1 || options.MinimumPathsPerDirection > sessionPathCount {
-		return options, errors.New("minimum paths per direction must be between 1 and 3")
+	if options.PathsPerDirection < 1 || options.PathsPerDirection > sessionPathCount {
+		return options, errors.New("paths per direction must be between 1 and 3")
+	}
+	if options.MinimumPathsPerDirection == 0 {
+		options.MinimumPathsPerDirection = options.PathsPerDirection
+	}
+	if options.MinimumPathsPerDirection < 1 || options.MinimumPathsPerDirection > options.PathsPerDirection {
+		return options, errors.New("minimum paths per direction must be between 1 and the maintained path count")
 	}
 	return options, nil
 }
@@ -74,7 +80,7 @@ func (session *Session) stateLocked() ConnectionState {
 		}
 		return state
 	}
-	if state.Outgoing >= sessionPathCount && state.Incoming >= sessionPathCount {
+	if state.Outgoing >= session.options.PathsPerDirection && state.Incoming >= session.options.PathsPerDirection {
 		state.State = "connected"
 	} else if state.Outgoing > 0 && state.Incoming > 0 {
 		state.State = "degraded"
