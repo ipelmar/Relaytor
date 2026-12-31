@@ -1,0 +1,90 @@
+package relaytor
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"time"
+)
+
+// ReadLine processes a newline-delimited record before committing its consumption.
+// The handler must tolerate replay if the process stops before the commit.
+func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
+	if maximum < 1 || maximum > sessionChunkSize {
+		return errors.New("invalid line size limit")
+	}
+	session.readMu.Lock()
+	defer session.readMu.Unlock()
+	for {
+		session.mu.Lock()
+		deadline, changed := session.readDeadline, session.changed
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			session.mu.Unlock()
+			return os.ErrDeadlineExceeded
+		}
+		line := make([]byte, 0, min(maximum, 256))
+		appendChunk := func(chunk []byte) bool {
+			limit := min(len(chunk), maximum-len(line))
+			if end := bytes.IndexByte(chunk[:limit], '\n'); end >= 0 {
+				line = append(line, chunk[:end+1]...)
+				return true
+			}
+			line = append(line, chunk[:limit]...)
+			return false
+		}
+		complete := appendChunk(session.readBuffer)
+		for _, chunk := range session.incoming {
+			if complete || len(line) == maximum {
+				break
+			}
+			complete = appendChunk(chunk)
+		}
+		terminal := session.terminal
+		session.mu.Unlock()
+		if complete {
+			if err := handle(line[:len(line)-1]); err != nil {
+				return err
+			}
+			session.mu.Lock()
+			remaining := len(line)
+			for remaining > 0 {
+				if len(session.readBuffer) == 0 {
+					session.readBuffer = session.incoming[0]
+					session.incoming = session.incoming[1:]
+				}
+				consumed := min(remaining, len(session.readBuffer))
+				session.readBuffer = session.readBuffer[consumed:]
+				remaining -= consumed
+			}
+			err := session.saveLocked()
+			session.signal()
+			session.mu.Unlock()
+			if err != nil {
+				session.fail(err)
+			}
+			return err
+		}
+		if len(line) == maximum {
+			return errors.New("line exceeds session record limit")
+		}
+		timer, stop := deadlineChannel(deadline)
+		select {
+		case <-changed:
+		case <-timer:
+			stop()
+			return os.ErrDeadlineExceeded
+		case <-session.ctx.Done():
+			stop()
+			if terminal != nil {
+				return terminal
+			}
+			if len(line) > 0 {
+				return io.ErrUnexpectedEOF
+			}
+			return net.ErrClosed
+		}
+		stop()
+	}
+}
