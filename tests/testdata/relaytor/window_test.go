@@ -3,7 +3,9 @@ package relaytor
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net"
+	"os"
 	"testing"
 	"time"
 )
@@ -65,5 +67,56 @@ func TestRecoveryOptionsRejectInvalidValues(t *testing.T) {
 		if _, err := normalizeOptions(options); err == nil {
 			t.Fatal("accepted invalid options")
 		}
+	}
+}
+
+func TestWriteReportsAcknowledgedPrefixWhenWindowTimesOut(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sender := newSession(ctx, "peer")
+	defer sender.cancel()
+	outbound, remote := net.Pipe()
+	defer remote.Close()
+	sender.addPath(outbound, true)
+	readResult := make(chan error, 1)
+	go func() {
+		var frame sessionFrame
+		if err := readCircuitFrame(remote, &frame); err != nil {
+			readResult <- err
+			return
+		}
+		readResult <- writeSessionFrame(remote, sessionFrame{Kind: "ack", Sequence: frame.Sequence})
+	}()
+	result := make(chan struct {
+		n   int
+		err error
+	}, 1)
+	go func() {
+		n, err := sender.Write(bytes.Repeat([]byte{1}, 2*sessionChunkSize))
+		result <- struct {
+			n   int
+			err error
+		}{n, err}
+	}()
+	if err := <-readResult; err != nil {
+		t.Fatal(err)
+	}
+	for {
+		sender.mu.Lock()
+		ack := sender.acknowledged
+		sender.mu.Unlock()
+		if ack == 1 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("acknowledgement was not processed")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	_ = sender.SetWriteDeadline(time.Now().Add(-time.Second))
+	got := <-result
+	if got.n != sessionChunkSize || !errors.Is(got.err, os.ErrDeadlineExceeded) {
+		t.Fatalf("Write returned %d, %v", got.n, got.err)
 	}
 }

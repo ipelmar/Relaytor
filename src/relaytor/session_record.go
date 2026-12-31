@@ -41,7 +41,6 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 			}
 			complete = appendChunk(chunk)
 		}
-		terminal := session.terminal
 		session.mu.Unlock()
 		if complete {
 			if err := handle(line[:len(line)-1]); err != nil {
@@ -77,6 +76,9 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 			return os.ErrDeadlineExceeded
 		case <-session.ctx.Done():
 			stop()
+			session.mu.Lock()
+			terminal := session.terminal
+			session.mu.Unlock()
 			if terminal != nil {
 				return terminal
 			}

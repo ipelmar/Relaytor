@@ -122,7 +122,6 @@ func (session *Session) Read(output []byte) (int, error) {
 			}
 			return n, nil
 		}
-		terminal := session.terminal
 		session.mu.Unlock()
 		timer, stop := deadlineChannel(deadline)
 		select {
@@ -132,6 +131,9 @@ func (session *Session) Read(output []byte) (int, error) {
 			return 0, os.ErrDeadlineExceeded
 		case <-session.ctx.Done():
 			stop()
+			session.mu.Lock()
+			terminal := session.terminal
+			session.mu.Unlock()
 			if terminal != nil {
 				return 0, terminal
 			}
@@ -151,6 +153,7 @@ func (session *Session) Write(input []byte) (int, error) {
 	written := 0
 	for len(input) > 0 {
 		session.mu.Lock()
+		firstSequence := session.sent + 1
 		batchBytes := 0
 		for len(session.pending) < session.options.SendWindow && batchBytes < len(input) {
 			n := min(sessionChunkSize, len(input)-batchBytes)
@@ -164,6 +167,12 @@ func (session *Session) Write(input []byte) (int, error) {
 			err = session.deliverPending()
 		}
 		if err != nil {
+			session.mu.Lock()
+			acknowledged := session.acknowledged
+			session.mu.Unlock()
+			if acknowledged >= firstSequence {
+				written += min(batchBytes, int(acknowledged-firstSequence+1)*sessionChunkSize)
+			}
 			session.fail(err)
 			return written, err
 		}
