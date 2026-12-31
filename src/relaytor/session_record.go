@@ -66,7 +66,7 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 				session.readBuffer = session.readBuffer[consumed:]
 				remaining -= consumed
 			}
-			err := session.saveLocked()
+			err := session.saveReadLocked()
 			session.signal()
 			session.mu.Unlock()
 			if err != nil {
@@ -88,11 +88,11 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 			session.mu.Lock()
 			terminal := session.terminal
 			session.mu.Unlock()
+			if len(line) > 0 && (terminal == nil || errors.Is(terminal, io.EOF)) {
+				return io.ErrUnexpectedEOF
+			}
 			if terminal != nil {
 				return terminal
-			}
-			if len(line) > 0 {
-				return io.ErrUnexpectedEOF
 			}
 			return net.ErrClosed
 		}

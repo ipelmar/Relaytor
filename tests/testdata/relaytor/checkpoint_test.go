@@ -87,3 +87,43 @@ func TestCheckpointRestoresUnacknowledgedWindow(t *testing.T) {
 		t.Fatalf("%q %v", data, err)
 	}
 }
+
+func TestGracefulCloseAllowsDrainingCheckpointedBytes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "state.json")
+	sender, receiver := newSession(ctx, "bob"), newSession(ctx, "alice")
+	if err := receiver.openCheckpoint(path, "invite", "bob", false); err != nil {
+		t.Fatal(err)
+	}
+	left, right := net.Pipe()
+	sender.addPath(left, true)
+	receiver.addPath(right, false)
+	if _, err := sender.Write([]byte("line\ntrailing")); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-receiver.stopped:
+	case <-ctx.Done():
+		t.Fatal("receiver did not close")
+	}
+	if err := receiver.ReadLine(64, func(line []byte) error {
+		if string(line) != "line" {
+			t.Fatalf("unexpected line %q", line)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	buffer := make([]byte, 8)
+	if _, err := io.ReadFull(receiver, buffer); err != nil || string(buffer) != "trailing" {
+		t.Fatalf("got %q, %v", buffer, err)
+	}
+	removed, err := RemoveClosedCheckpoint(path)
+	if err != nil || !removed {
+		t.Fatalf("finished checkpoint was not removed: %v", err)
+	}
+}

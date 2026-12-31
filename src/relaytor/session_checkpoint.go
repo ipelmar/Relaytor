@@ -12,6 +12,8 @@ import (
 	"github.com/ipelmar/Relaytor/src/internal/protocol"
 )
 
+var errClosedCheckpoint = errors.New("session checkpoint is closed")
+
 type sessionCheckpoint struct {
 	path     string
 	lock     *os.File
@@ -92,8 +94,11 @@ func readCheckpoint(path string) (checkpointData, error) {
 	if err = json.NewDecoder(io.LimitReader(file, 8<<20)).Decode(&data); err != nil {
 		return data, err
 	}
-	if data.Version != 1 || data.Closed {
-		return data, errors.New("checkpoint is closed or has unsupported version")
+	if data.Version != 1 {
+		return data, errors.New("unsupported checkpoint version")
+	}
+	if data.Closed {
+		return data, errClosedCheckpoint
 	}
 	if data.Acknowledged > data.Sent || data.Sent-data.Acknowledged != uint64(len(data.Pending)) || len(data.Pending) > 64 || len(data.Incoming) > 64 || len(data.ReadBuffer) > sessionChunkSize {
 		return data, errors.New("invalid checkpoint counters")
@@ -188,4 +193,40 @@ func (client *Client) Resume(ctx context.Context, path string, options SessionOp
 	options.StatePath = path
 	options.resume = true
 	return client.startSession(ctx, invite, options)
+}
+
+// RemoveClosedCheckpoint removes a finished checkpoint only after acquiring
+// its ownership lock. It leaves active, resumable, and unreadable state intact.
+func RemoveClosedCheckpoint(path string) (bool, error) {
+	lock, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return false, err
+	}
+	defer lock.Close()
+	if err = syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return false, nil
+		}
+		return false, err
+	}
+	_, err = readCheckpoint(path)
+	if !errors.Is(err, errClosedCheckpoint) {
+		if errors.Is(err, os.ErrNotExist) {
+			return true, nil
+		}
+		return false, err
+	}
+	if err = os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return false, err
+	}
+	return true, nil
+}
+
+func (session *Session) saveReadLocked() error {
+	// A graceful close has already made this checkpoint non-resumable.
+	// Buffered bytes belong to the current reader even after the lock is released.
+	if session.checkpoint != nil && session.checkpoint.closed {
+		return nil
+	}
+	return session.saveLocked()
 }

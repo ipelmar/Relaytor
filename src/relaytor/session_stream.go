@@ -113,7 +113,7 @@ func (session *Session) Read(output []byte) (int, error) {
 		if len(session.readBuffer) > 0 {
 			n := copy(output, session.readBuffer)
 			session.readBuffer = session.readBuffer[n:]
-			err := session.saveLocked()
+			err := session.saveReadLocked()
 			session.signal()
 			session.mu.Unlock()
 			if err != nil {
