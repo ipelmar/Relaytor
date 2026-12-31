@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -71,21 +72,37 @@ func sendRequest(connection net.Conn, value request) error {
 }
 
 func readEvent(reader *bufio.Reader) (event, error) {
+	var pending []byte
+	return readEventLine(reader, &pending)
+}
+
+func readEventLine(reader *bufio.Reader, pending *[]byte) (event, error) {
 	var value event
-	var line []byte
+	line := *pending
 	for {
 		fragment, err := reader.ReadSlice('\n')
 		if len(line)+len(fragment) > maxEncodedLine {
+			*pending = nil
 			return value, errors.New("Relaytor API event exceeded the size limit")
+		}
+		if err == nil && len(line) == 0 {
+			line = fragment
+			break
 		}
 		line = append(line, fragment...)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, bufio.ErrBufferFull) {
+			if errors.Is(err, io.EOF) && len(line) > 0 {
+				*pending = nil
+				return value, io.ErrUnexpectedEOF
+			}
+			*pending = line
 			return value, err
 		}
 	}
+	*pending = nil
 	if err := json.Unmarshal(line, &value); err != nil {
 		return value, fmt.Errorf("decode Relaytor API event: %w", err)
 	}
@@ -133,12 +150,15 @@ func (client *Client) exchangeAny(ctx context.Context, value request, expected .
 
 // socketStream adapts bounded local API frames to a circuit byte stream.
 type socketStream struct {
-	connection net.Conn
-	reader     *bufio.Reader
-	readMu     sync.Mutex
-	writeMu    sync.Mutex
-	buffer     []byte
-	PeerID     ContactID
+	connection   net.Conn
+	reader       *bufio.Reader
+	readMu       sync.Mutex
+	writeMu      sync.Mutex
+	buffer       []byte
+	pendingEvent []byte
+	deadlineMu   sync.Mutex
+	readDeadline time.Time
+	PeerID       ContactID
 }
 
 func (session *socketStream) Read(output []byte) (int, error) {
@@ -147,8 +167,14 @@ func (session *socketStream) Read(output []byte) (int, error) {
 	}
 	session.readMu.Lock()
 	defer session.readMu.Unlock()
+	session.deadlineMu.Lock()
+	expired := !session.readDeadline.IsZero() && !time.Now().Before(session.readDeadline)
+	session.deadlineMu.Unlock()
+	if expired {
+		return 0, os.ErrDeadlineExceeded
+	}
 	for len(session.buffer) == 0 {
-		eventValue, err := readEvent(session.reader)
+		eventValue, err := readEventLine(session.reader, &session.pendingEvent)
 		if err != nil {
 			return 0, err
 		}
@@ -174,13 +200,14 @@ func (session *socketStream) Write(input []byte) (int, error) {
 	session.writeMu.Lock()
 	defer session.writeMu.Unlock()
 	written := 0
+	encoder := json.NewEncoder(session.connection)
 	for len(input) > 0 {
 		n := len(input)
 		if n > maxFrameBytes {
 			n = maxFrameBytes
 		}
 		frame := request{Version: apiVersion, Action: "data", Data: base64.RawURLEncoding.EncodeToString(input[:n])}
-		if err := json.NewEncoder(session.connection).Encode(frame); err != nil {
+		if err := encoder.Encode(frame); err != nil {
 			return written, err
 		}
 		written += n
@@ -193,10 +220,22 @@ func (session *socketStream) Close() error         { return session.connection.C
 func (session *socketStream) LocalAddr() net.Addr  { return session.connection.LocalAddr() }
 func (session *socketStream) RemoteAddr() net.Addr { return session.connection.RemoteAddr() }
 func (session *socketStream) SetDeadline(deadline time.Time) error {
-	return session.connection.SetDeadline(deadline)
+	session.deadlineMu.Lock()
+	defer session.deadlineMu.Unlock()
+	if err := session.connection.SetDeadline(deadline); err != nil {
+		return err
+	}
+	session.readDeadline = deadline
+	return nil
 }
 func (session *socketStream) SetReadDeadline(deadline time.Time) error {
-	return session.connection.SetReadDeadline(deadline)
+	session.deadlineMu.Lock()
+	defer session.deadlineMu.Unlock()
+	if err := session.connection.SetReadDeadline(deadline); err != nil {
+		return err
+	}
+	session.readDeadline = deadline
+	return nil
 }
 func (session *socketStream) SetWriteDeadline(deadline time.Time) error {
 	return session.connection.SetWriteDeadline(deadline)

@@ -203,36 +203,34 @@ func (manager *sessionRouteManager) connectLane(session *Session, invite protoco
 	}
 }
 func (session *Session) monitorAvailability() {
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	unavailableSince := time.Time{}
+	var unavailableSince time.Time
 	for {
-		select {
-		case <-session.ctx.Done():
-			return
-		case <-ticker.C:
-		}
 		session.mu.Lock()
-		incoming, outgoing := 0, 0
-		for _, outbound := range session.paths {
-			if outbound {
-				outgoing++
-			} else {
-				incoming++
+		state := session.stateLocked()
+		changed := session.changed
+		session.mu.Unlock()
+		var deadline time.Time
+		if state.Incoming > 0 && state.Outgoing > 0 {
+			unavailableSince = time.Time{}
+		} else {
+			if unavailableSince.IsZero() {
+				unavailableSince = time.Now()
+			}
+			deadline = unavailableSince.Add(session.options.Recovery.RecoveryTimeout)
+			if !time.Now().Before(deadline) {
+				session.fail(errors.New("Relaytor recovery timed out"))
+				return
 			}
 		}
-		session.mu.Unlock()
-		if incoming > 0 && outgoing > 0 {
-			unavailableSince = time.Time{}
-			continue
-		}
-		if unavailableSince.IsZero() {
-			unavailableSince = time.Now()
-		}
-		if time.Since(unavailableSince) > session.options.Recovery.RecoveryTimeout {
-			session.fail(errors.New("Relaytor recovery timed out"))
+		timer, stop := deadlineChannel(deadline)
+		select {
+		case <-session.ctx.Done():
+			stop()
 			return
+		case <-changed:
+		case <-timer:
 		}
+		stop()
 	}
 }
 

@@ -6,11 +6,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testContactID() ContactID {
@@ -112,5 +115,51 @@ func TestReadEventRejectsOversizedLine(t *testing.T) {
 	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("x", maxEncodedLine+1)+"\n"), 1024)
 	if _, err := readEvent(reader); err == nil {
 		t.Fatal("accepted oversized event")
+	}
+}
+
+func TestSocketReadRetainsPartialEventAfterTimeout(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	session := &socketStream{connection: left, reader: bufio.NewReader(left)}
+	encoded, err := json.Marshal(event{Version: apiVersion, Type: "data", Data: "aGVsbG8"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixWritten := make(chan error, 1)
+	go func() { _, err := right.Write(encoded[:12]); prefixWritten <- err }()
+	if err = session.SetReadDeadline(time.Now().Add(80 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var output [5]byte
+	if _, err = session.Read(output[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected timeout, got %v", err)
+	}
+	if err = <-prefixWritten; err != nil {
+		t.Fatal(err)
+	}
+	if err = session.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = right.Write(append(encoded[12:], '\n')) }()
+	if _, err = io.ReadFull(session, output[:]); err != nil || string(output[:]) != "hello" {
+		t.Fatalf("%q %v", output, err)
+	}
+}
+
+func TestSocketDeadlineAppliesToBufferedBytes(t *testing.T) {
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	session := &socketStream{connection: left, buffer: []byte("ok")}
+	_ = session.SetDeadline(time.Now().Add(-time.Second))
+	var output [2]byte
+	if _, err := session.Read(output[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("got %v", err)
+	}
+	_ = session.SetReadDeadline(time.Time{})
+	if n, err := session.Read(output[:]); n != 2 || err != nil || string(output[:]) != "ok" {
+		t.Fatalf("%q %v", output, err)
 	}
 }

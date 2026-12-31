@@ -172,7 +172,10 @@ func (session *Session) openCheckpoint(path, invite, local string, resume bool) 
 // reopens it after a restart; the peer must remain alive or resume its own state.
 func (session *Session) Suspend() error {
 	session.mu.Lock()
-	err := session.saveLocked()
+	var err error
+	if session.checkpoint == nil || !session.checkpoint.released {
+		err = session.saveLocked()
+	}
 	session.mu.Unlock()
 	session.cancel()
 	<-session.stopped

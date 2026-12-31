@@ -127,3 +127,19 @@ func TestGracefulCloseAllowsDrainingCheckpointedBytes(t *testing.T) {
 		t.Fatalf("finished checkpoint was not removed: %v", err)
 	}
 }
+
+func TestRepeatedSuspendLeavesCheckpointResumable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.json")
+	session := newSession(context.Background(), "peer")
+	if err := session.openCheckpoint(path, "invite", "local", false); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := session.Suspend(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := readCheckpoint(path); err != nil {
+		t.Fatal(err)
+	}
+}

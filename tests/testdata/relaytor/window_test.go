@@ -120,3 +120,18 @@ func TestWriteReportsAcknowledgedPrefixWhenWindowTimesOut(t *testing.T) {
 		t.Fatalf("Write returned %d, %v", got.n, got.err)
 	}
 }
+
+func TestRecoveryHonorsSubsecondTimeout(t *testing.T) {
+	session := newSession(context.Background(), "peer")
+	defer session.cancel()
+	session.options.Recovery.RecoveryTimeout = 20 * time.Millisecond
+	go session.monitorAvailability()
+	select {
+	case <-session.stopped:
+		if state := session.State(); state.Error != "Relaytor recovery timed out" {
+			t.Fatal(state)
+		}
+	case <-time.After(700 * time.Millisecond):
+		t.Fatal("recovery exceeded its configured timeout")
+	}
+}
