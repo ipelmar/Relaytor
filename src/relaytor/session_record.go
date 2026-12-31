@@ -41,6 +41,15 @@ func (session *Session) ReadLine(maximum int, handle func([]byte) error) error {
 			}
 			complete = appendChunk(chunk)
 		}
+		// An unfinished line can span more frames than the receive queue.
+		// Consolidate its bytes without committing consumption, freeing slots
+		// for the remaining frames while keeping the whole line replayable.
+		if !complete && len(line) < maximum && len(session.incoming) > 0 {
+			session.readBuffer = line
+			session.incoming = nil
+			session.signal()
+			changed = session.changed
+		}
 		session.mu.Unlock()
 		if complete {
 			if err := handle(line[:len(line)-1]); err != nil {

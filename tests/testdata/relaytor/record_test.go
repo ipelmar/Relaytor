@@ -3,8 +3,11 @@ package relaytor
 import (
 	"context"
 	"errors"
+	"net"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestReadLineReplaysUncommittedRecordAfterResume(t *testing.T) {
@@ -42,5 +45,36 @@ func TestReadLineReplaysUncommittedRecordAfterResume(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestReadLineSpansMoreFramesThanReceiveQueue(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sender, receiver := newSession(ctx, "receiver"), newSession(ctx, "sender")
+	left, right := net.Pipe()
+	sender.addPath(left, true)
+	receiver.addPath(right, false)
+	expected := strings.Repeat("a", 100)
+	sent := make(chan error, 1)
+	go func() {
+		for _, value := range []byte(expected + "\n") {
+			if _, err := sender.Write([]byte{value}); err != nil {
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+	if err := receiver.ReadLine(256, func(line []byte) error {
+		if string(line) != expected {
+			t.Errorf("received %q", line)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-sent; err != nil {
+		t.Fatal(err)
 	}
 }
