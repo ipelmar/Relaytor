@@ -119,4 +119,16 @@ Each route lane now keeps its own retry backoff. Consecutive failed attempts gro
 
 `./scripts/test.sh` includes 100 simultaneous in-memory session transfers with primary-path failures, an adaptive-window slow-reader test, retry bounds and cancellation. These tests exercise stream recovery rather than creating 100 real Bettor circuits. The separate Bettor integration fixture tests prepared routes and recovery through actual local Bettor nodes.
 
-Run `./scripts/benchmark.sh -benchtime=2s -count=3` to compare frame encoding and fixed/adaptive-window transfers. It reports allocations and throughput without the race detector. The transfer benchmark uses `net.Pipe`; its results exclude real network latency, Bettor encryption and durable checkpoints. The reusable encoder retains its frame descriptor as well as its byte buffer to avoid a per-frame descriptor allocation, and clears payload references after encoding.
+Run `./scripts/benchmark.sh -benchtime=2s -count=3` to compare frame encoding and fixed/adaptive-window transfers. It reports allocations and throughput without the race detector. The transfer benchmark uses `net.Pipe`; its results exclude real network latency, Bettor encryption and durable checkpoints. The reusable encoder writes the known session frame shapes directly into its byte buffer, preserving the existing JSON wire format. Unknown frame kinds use the general JSON encoder. Tests compare all frame shapes against standard JSON encoding.
+
+### Interactive latency and idle memory
+
+Acknowledgements use a single pending cumulative sequence per path. A busy writer sends the latest sequence instead of storing a growing queue of obsolete acknowledgements. There is no batching timer or intentional acknowledgement delay. Duplicate frames still trigger an acknowledgement, allowing recovery when an earlier acknowledgement was lost.
+
+Inbound paths reserve eight ordinary control-frame slots. Outbound paths reserve twice the configured send window plus eight slots, rather than reserving 128 slots on every path. These are queue capacity limits, not delayed-send thresholds.
+
+If acknowledgements stall while another prepared outgoing path exists, a retransmission timeout switches to that alternative and replays unacknowledged frames. The receiver suppresses duplicates. This avoids waiting for the heartbeat timeout to close an otherwise live but stalled connection; it does not guarantee zero delay or prevent underlying packet loss.
+
+Applications can set `MinimumPathsPerDirection: 1` while keeping `PathsPerDirection: 3` to let setup return once one path in each direction is ready. Remaining fallbacks are established in the background. During that initial period fewer fallbacks are available. The default still waits for all configured paths.
+
+See [performance measurements](performance.md) for the tested gains and their limits.

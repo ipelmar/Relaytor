@@ -1,14 +1,12 @@
 package relaytor
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
-	"encoding/json"
 	"io"
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -18,8 +16,10 @@ type sessionFrame struct {
 	Data     []byte `json:"data,omitempty"`
 }
 type sessionPath struct {
-	sendWindow         int
-	acknowledgedCredit uint64
+	acknowledgedSequence atomic.Uint64
+	acknowledgementReady chan struct{}
+	sendWindow           int
+	acknowledgedCredit   uint64
 	// Timing fields are guarded by session.mu.
 	probeSequence              uint64
 	probeStarted               time.Time
@@ -49,6 +49,18 @@ func (path *sessionPath) enqueue(frame sessionFrame) bool {
 		return false
 	default:
 	}
+	if frame.Kind == "ack" {
+		for previous := path.acknowledgedSequence.Load(); frame.Sequence > previous; previous = path.acknowledgedSequence.Load() {
+			if path.acknowledgedSequence.CompareAndSwap(previous, frame.Sequence) {
+				break
+			}
+		}
+		select {
+		case path.acknowledgementReady <- struct{}{}:
+		default:
+		}
+		return true
+	}
 	select {
 	case path.writes <- frame:
 		return true
@@ -72,6 +84,8 @@ func (path *sessionPath) run() {
 			select {
 			case <-path.done:
 				return
+			case <-path.acknowledgementReady:
+				frame = sessionFrame{Kind: "ack", Sequence: path.acknowledgedSequence.Load()}
 			case frame = <-path.writes:
 			case <-ticker.C:
 				frame = sessionFrame{Kind: "ping"}
@@ -201,39 +215,4 @@ func (path *sessionPath) receive(frame sessionFrame) bool {
 func writeSessionFrame(writer io.Writer, value sessionFrame) error {
 	var encoder sessionFrameEncoder
 	return encoder.write(writer, value)
-}
-
-type sessionFrameEncoder struct {
-	buffer  bytes.Buffer
-	encoder *json.Encoder
-	value   sessionFrame
-}
-
-func (frame *sessionFrameEncoder) write(writer io.Writer, value sessionFrame) error {
-	if frame.encoder == nil {
-		frame.encoder = json.NewEncoder(&frame.buffer)
-	}
-	frame.buffer.Reset()
-	var prefix [4]byte
-	frame.buffer.Write(prefix[:])
-	frame.value = value
-	err := frame.encoder.Encode(&frame.value)
-	frame.value = sessionFrame{}
-	if err != nil {
-		return err
-	}
-	packet := frame.buffer.Bytes()
-	packet = packet[:len(packet)-1] // Preserve the existing wire encoding without the encoder's newline.
-	binary.BigEndian.PutUint32(packet[:4], uint32(len(packet)-4))
-	for len(packet) > 0 {
-		n, err := writer.Write(packet)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrNoProgress
-		}
-		packet = packet[n:]
-	}
-	return nil
 }

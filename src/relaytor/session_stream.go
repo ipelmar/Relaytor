@@ -110,7 +110,11 @@ func (session *Session) fail(err error) {
 	session.cancel()
 }
 func (session *Session) addPath(connection net.Conn, outbound bool) *sessionPath {
-	path := &sessionPath{connection: connection, session: session, outbound: outbound, writes: make(chan sessionFrame, 128), done: make(chan struct{})}
+	queuedFrames := 8
+	if outbound {
+		queuedFrames = 2*session.options.SendWindow + 8
+	}
+	path := &sessionPath{acknowledgementReady: make(chan struct{}, 1), connection: connection, session: session, outbound: outbound, writes: make(chan sessionFrame, queuedFrames), done: make(chan struct{})}
 	session.mu.Lock()
 	session.paths[path] = outbound
 	session.lastConnected = time.Now()
@@ -310,6 +314,14 @@ func (session *Session) deliverInput(input []byte) (written int, result error) {
 			if previous != nil {
 				previous.retryBackoff = min(previous.retryBackoff+1, 5)
 				previous.reduceSendWindow()
+				// A live TCP path can still stall. Try a prepared alternative without
+				// waiting for the much longer heartbeat timeout to destroy this path.
+				for candidate, outbound := range session.paths {
+					if outbound && candidate != previous {
+						session.preferredPath = candidate
+						break
+					}
+				}
 			}
 			session.mu.Unlock()
 			resend = true
