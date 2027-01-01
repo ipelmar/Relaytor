@@ -161,3 +161,62 @@ func TestBlockedWriteReportsPeerTermination(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestWindowRefillsBeforeWholeBatchAcknowledged(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sender := newSession(ctx, "peer")
+	defer sender.cancel()
+	sender.options.SendWindow = 2
+	left, right := net.Pipe()
+	defer right.Close()
+	sender.addPath(left, true)
+	result := make(chan error, 1)
+	go func() {
+		for seq := uint64(1); seq <= 3; seq++ {
+			var frame sessionFrame
+			if err := readCircuitFrame(right, &frame); err != nil {
+				result <- err
+				return
+			}
+			if frame.Sequence != seq {
+				result <- errors.New("unexpected sequence")
+				return
+			}
+			if seq == 2 {
+				if err := writeSessionFrame(right, sessionFrame{Kind: "ack", Sequence: 1}); err != nil {
+					result <- err
+					return
+				}
+			}
+		}
+		result <- writeSessionFrame(right, sessionFrame{Kind: "ack", Sequence: 3})
+	}()
+	if n, err := sender.Write(bytes.Repeat([]byte{1}, 3*sessionChunkSize)); err != nil || n != 3*sessionChunkSize {
+		t.Fatalf("write %d %v", n, err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetransmissionTimingAdaptsAndBounds(t *testing.T) {
+	session := newSession(context.Background(), "peer")
+	defer session.cancel()
+	path := &sessionPath{session: session}
+	if path.retransmitDelay() != time.Second {
+		t.Fatal("incorrect initial timeout")
+	}
+	path.observeRTT(100 * time.Millisecond)
+	if path.retransmitDelay() != 300*time.Millisecond {
+		t.Fatal(path.retransmitDelay())
+	}
+	path.retryBackoff = 2
+	if path.retransmitDelay() != 1200*time.Millisecond {
+		t.Fatal(path.retransmitDelay())
+	}
+	path.observeRTT(time.Hour)
+	if path.retransmitDelay() != 30*time.Second {
+		t.Fatal("timeout unbounded")
+	}
+}

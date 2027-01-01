@@ -191,63 +191,72 @@ func (session *Session) Write(input []byte) (int, error) {
 		session.fail(err)
 		return 0, err
 	}
-	written := 0
-	for len(input) > 0 {
-		session.mu.Lock()
-		firstSequence := session.sent + 1
-		batchBytes := 0
-		for len(session.pending) < session.options.SendWindow && batchBytes < len(input) {
-			n := min(sessionChunkSize, len(input)-batchBytes)
-			session.sent++
-			session.pending = append(session.pending, sessionFrame{Kind: "data", Sequence: session.sent, Data: append([]byte(nil), input[batchBytes:batchBytes+n]...)})
-			batchBytes += n
-		}
-		err := session.saveLocked()
-		session.mu.Unlock()
-		if err == nil {
-			err = session.deliverPending()
-		}
-		if err != nil {
-			session.mu.Lock()
-			acknowledged := session.acknowledged
-			session.mu.Unlock()
-			if acknowledged >= firstSequence {
-				written += min(batchBytes, int(acknowledged-firstSequence+1)*sessionChunkSize)
-			}
-			session.fail(err)
-			return written, err
-		}
-		written += batchBytes
-		input = input[batchBytes:]
+	n, err := session.deliverInput(input)
+	if err != nil {
+		session.fail(err)
 	}
-	return written, nil
+	return n, err
 }
-func (session *Session) deliverPending() error {
-	var retry *time.Ticker
+
+func (session *Session) deliverPending() error { _, err := session.deliverInput(nil); return err }
+
+func (session *Session) deliverInput(input []byte) (written int, result error) {
+	session.mu.Lock()
+	firstSequence := session.sent + 1
+	session.mu.Unlock()
+	accepted := 0
+	defer func() {
+		session.mu.Lock()
+		ack := session.acknowledged
+		session.mu.Unlock()
+		if ack >= firstSequence {
+			written = min(len(input), int(ack-firstSequence+1)*sessionChunkSize)
+		}
+	}()
+	var retry *time.Timer
 	defer func() {
 		if retry != nil {
 			retry.Stop()
 		}
 	}()
 	var previous *sessionPath
+	var highestQueued uint64
+	var previousAcknowledged uint64
 	resend := true
 	for {
 		session.mu.Lock()
 		if session.terminal != nil {
 			err := session.terminal
 			session.mu.Unlock()
-			return err
+			return 0, err
 		}
 		if session.ctx.Err() != nil {
 			session.mu.Unlock()
-			return net.ErrClosed
+			return 0, net.ErrClosed
 		}
-		if len(session.pending) == 0 {
+		if !session.writeDeadline.IsZero() && !time.Now().Before(session.writeDeadline) {
 			session.mu.Unlock()
-			return nil
+			return 0, os.ErrDeadlineExceeded
+		}
+		previousAccepted := accepted
+		for accepted < len(input) && len(session.pending) < session.activeSendWindow() {
+			n := min(sessionChunkSize, len(input)-accepted)
+			session.sent++
+			session.pending = append(session.pending, sessionFrame{Kind: "data", Sequence: session.sent, Data: append([]byte(nil), input[accepted:accepted+n]...)})
+			accepted += n
+		}
+		if accepted != previousAccepted {
+			if err := session.saveLocked(); err != nil {
+				session.mu.Unlock()
+				return 0, err
+			}
+		}
+		if len(session.pending) == 0 && accepted == len(input) {
+			session.mu.Unlock()
+			return len(input), nil
 		}
 		if retry == nil {
-			retry = time.NewTicker(session.options.Recovery.RetransmitInterval)
+			retry = time.NewTimer(session.options.Recovery.RetransmitInterval)
 		}
 		deadline, changed := session.writeDeadline, session.waitChannel()
 		selected := session.preferredPath
@@ -263,14 +272,32 @@ func (session *Session) deliverPending() error {
 		}
 		if !deadline.IsZero() && !time.Now().Before(deadline) {
 			session.mu.Unlock()
-			return os.ErrDeadlineExceeded
+			return 0, os.ErrDeadlineExceeded
 		}
-		if selected != nil && (resend || selected != previous) {
+		if selected != nil {
+			retransmission := (resend || selected != previous) && highestQueued > 0
+			restartTimer := resend || selected != previous || previousAcknowledged != session.acknowledged
+			if retransmission {
+				highestQueued = 0
+				selected.probeSequence = 0
+			}
 			for _, frame := range session.pending {
+				if frame.Sequence <= highestQueued {
+					continue
+				}
 				if !selected.enqueue(frame) {
 					break
 				}
+				highestQueued = frame.Sequence
+				if !retransmission && selected.probeSequence == 0 {
+					selected.probeSequence = frame.Sequence
+					selected.probeStarted = time.Now()
+				}
 			}
+			if restartTimer {
+				retry.Reset(selected.retransmitDelay())
+			}
+			previousAcknowledged = session.acknowledged
 			previous = selected
 			resend = false
 		}
@@ -279,19 +306,25 @@ func (session *Session) deliverPending() error {
 		select {
 		case <-changed:
 		case <-retry.C:
+			session.mu.Lock()
+			if previous != nil {
+				previous.retryBackoff = min(previous.retryBackoff+1, 5)
+				previous.reduceSendWindow()
+			}
+			session.mu.Unlock()
 			resend = true
 		case <-timer:
 			stop()
-			return os.ErrDeadlineExceeded
+			return 0, os.ErrDeadlineExceeded
 		case <-session.ctx.Done():
 			stop()
 			session.mu.Lock()
 			err := session.terminal
 			session.mu.Unlock()
 			if err != nil {
-				return err
+				return 0, err
 			}
-			return net.ErrClosed
+			return 0, net.ErrClosed
 		}
 		stop()
 	}

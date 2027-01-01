@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -15,12 +14,16 @@ import (
 var errClosedCheckpoint = errors.New("session checkpoint is closed")
 
 type sessionCheckpoint struct {
-	path     string
-	lock     *os.File
-	invite   string
-	local    string
-	closed   bool
-	released bool
+	path           string
+	lock           *os.File
+	invite         string
+	local          string
+	closed         bool
+	released       bool
+	previous       *checkpointData
+	journalBytes   int64
+	journalRecords int
+	journalFailure error
 }
 type checkpointData struct {
 	Version      int
@@ -51,7 +54,11 @@ func (session *Session) saveLocked() error {
 		return errors.New("checkpoint is no longer owned by this session")
 	}
 	data := checkpointData{1, checkpoint.invite, checkpoint.local, session.PeerID, checkpoint.closed, session.sent, session.acknowledged, session.received, session.pending, session.incoming, session.readBuffer}
-	file, err := os.CreateTemp(filepath.Dir(checkpoint.path), ".relaytor-state-")
+	return checkpoint.save(data)
+}
+
+func saveCheckpointSnapshot(path string, data checkpointData) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".relaytor-state-")
 	if err != nil {
 		return err
 	}
@@ -67,10 +74,10 @@ func (session *Session) saveLocked() error {
 	if closeError != nil {
 		return closeError
 	}
-	if err = os.Rename(file.Name(), checkpoint.path); err != nil {
+	if err = os.Rename(file.Name(), path); err != nil {
 		return err
 	}
-	directory, err := os.Open(filepath.Dir(checkpoint.path))
+	directory, err := os.Open(filepath.Dir(path))
 	if err != nil {
 		return err
 	}
@@ -91,10 +98,10 @@ func readCheckpoint(path string) (checkpointData, error) {
 		return data, err
 	}
 	defer file.Close()
-	if err = json.NewDecoder(io.LimitReader(file, 8<<20)).Decode(&data); err != nil {
+	if data, err = readCheckpointJournal(file); err != nil {
 		return data, err
 	}
-	if data.Version != 1 {
+	if data.Version != 1 && data.Version != 2 {
 		return data, errors.New("unsupported checkpoint version")
 	}
 	if data.Closed {

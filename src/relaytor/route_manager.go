@@ -143,41 +143,42 @@ func retryRoute(ctx context.Context, interval time.Duration) bool {
 	}
 }
 func (manager *sessionRouteManager) maintainIncoming(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+	var backoff routeRetryBackoff
 	for session.ctx.Err() == nil {
-		manager.acceptLane(session, invite, certificate)
-		if !retryRoute(session.ctx, session.options.Recovery.RouteRetryInterval) {
+		connected := manager.acceptLane(session, invite, certificate)
+		if !retryRoute(session.ctx, backoff.next(session.options.Recovery.RouteRetryInterval, connected)) {
 			return
 		}
 	}
 }
-func (manager *sessionRouteManager) acceptLane(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+func (manager *sessionRouteManager) acceptLane(session *Session, invite protocol.Invite, certificate tls.Certificate) bool {
 	prepared, err := manager.primitives.PrepareReceiveRoute(session.ctx)
 	if err != nil {
-		return
+		return false
 	}
 	defer prepared.Close()
 	payload, err := json.Marshal(prepared.Descriptor)
 	if err != nil {
-		return
+		return false
 	}
 	record, err := invite.SealOffer(payload, time.Now())
 	if err != nil {
-		return
+		return false
 	}
 	publish, cancel := context.WithTimeout(session.ctx, 15*time.Second)
 	_, err = manager.primitives.directory(publish, "directory-put", invite.Mailbox(), record)
 	cancel()
 	if err != nil {
-		return
+		return false
 	}
 	prepared.connection.SetReadDeadline(time.Now().Add(80 * time.Second))
 	connection, err := prepared.Accept()
 	if err != nil {
-		return
+		return false
 	}
 	secured, err := invite.Authenticate(session.ctx, connection, certificate, true)
 	if err != nil {
-		return
+		return false
 	}
 	path := session.addPath(secured, false)
 	select {
@@ -185,9 +186,12 @@ func (manager *sessionRouteManager) acceptLane(session *Session, invite protocol
 	case <-session.ctx.Done():
 		path.close()
 	}
+	return true
 }
 func (manager *sessionRouteManager) maintainOutgoing(session *Session, invite protocol.Invite, certificate tls.Certificate) {
+	var backoff routeRetryBackoff
 	for session.ctx.Err() == nil {
+		connected := false
 		lookup, cancel := context.WithTimeout(session.ctx, 15*time.Second)
 		record, err := manager.primitives.directory(lookup, "directory-get", invite.Mailbox(), nil)
 		cancel()
@@ -196,24 +200,24 @@ func (manager *sessionRouteManager) maintainOutgoing(session *Session, invite pr
 			if err == nil {
 				var descriptor ReceiveRoute
 				if json.Unmarshal(payload, &descriptor) == nil && descriptor.Handle != ([32]byte{}) {
-					manager.connectLane(session, invite, certificate, descriptor)
+					connected = manager.connectLane(session, invite, certificate, descriptor)
 				}
 			}
 		}
-		if !retryRoute(session.ctx, session.options.Recovery.RouteRetryInterval) {
+		if !retryRoute(session.ctx, backoff.next(session.options.Recovery.RouteRetryInterval, connected)) {
 			return
 		}
 	}
 }
-func (manager *sessionRouteManager) connectLane(session *Session, invite protocol.Invite, certificate tls.Certificate, descriptor ReceiveRoute) {
+func (manager *sessionRouteManager) connectLane(session *Session, invite protocol.Invite, certificate tls.Certificate, descriptor ReceiveRoute) bool {
 	connection, err := manager.primitives.AttachReceiveRoute(session.ctx, descriptor)
 	if err != nil {
-		return
+		return false
 	}
 	defer connection.Close()
 	secured, err := invite.Authenticate(session.ctx, connection, certificate, false)
 	if err != nil {
-		return
+		return false
 	}
 	path := session.addPath(secured, true)
 	select {
@@ -221,6 +225,7 @@ func (manager *sessionRouteManager) connectLane(session *Session, invite protoco
 	case <-session.ctx.Done():
 		path.close()
 	}
+	return true
 }
 func (session *Session) monitorAvailability() {
 	var unavailableSince time.Time

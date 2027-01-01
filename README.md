@@ -57,3 +57,5 @@ session, err := client.Call(ctx, recipient, options)
 Read `session.Events()` for connecting, connected, degraded, recovering and closed snapshots, or call `session.State()`. Slow subscribers receive the latest state without blocking network I/O.
 
 With StatePath enabled, use `session.Suspend()` for planned shutdown and `client.Resume(ctx, path, options)` after restarting. The same contact identity is required. Both endpoints need checkpoints to resume after both restart. `Close()` intentionally ends the session and makes its checkpoint non-resumable. See the [checkpoint contract](docs/README.md#checkpoint-and-resume-contract) before using persistent streams.
+
+Adaptive send windows, staggered route repair, load tests and benchmark commands are covered in [the detailed guide](docs/README.md#adaptive-sending-and-staggered-repair).

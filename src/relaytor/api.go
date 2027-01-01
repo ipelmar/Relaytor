@@ -70,6 +70,9 @@ type SessionOptions struct {
 	OnProgress func(string)
 	Recovery   RecoveryOptions
 	SendWindow int
+	// AdaptiveSendWindow grows the active window on acknowledgements and reduces it on timeout.
+	// SendWindow remains the hard upper bound.
+	AdaptiveSendWindow bool
 	// MinimumPathsPerDirection controls when setup returns. Zero waits for all three paths.
 	MinimumPathsPerDirection int
 	// PathsPerDirection sets the number of maintained paths. Zero uses three.

@@ -18,12 +18,19 @@ type sessionFrame struct {
 	Data     []byte `json:"data,omitempty"`
 }
 type sessionPath struct {
-	connection net.Conn
-	session    *Session
-	outbound   bool
-	writes     chan sessionFrame
-	done       chan struct{}
-	once       sync.Once
+	sendWindow         int
+	acknowledgedCredit uint64
+	// Timing fields are guarded by session.mu.
+	probeSequence              uint64
+	probeStarted               time.Time
+	smoothedRTT, timeVariation time.Duration
+	retryBackoff               int
+	connection                 net.Conn
+	session                    *Session
+	outbound                   bool
+	writes                     chan sessionFrame
+	done                       chan struct{}
+	once                       sync.Once
 }
 
 func (path *sessionPath) close() {
@@ -123,6 +130,12 @@ func (path *sessionPath) run() {
 				return
 			}
 			if frame.Sequence > path.session.acknowledged {
+				if path.probeSequence != 0 && frame.Sequence >= path.probeSequence {
+					path.observeRTT(time.Since(path.probeStarted))
+					path.probeSequence = 0
+				}
+				path.retryBackoff = 0
+				path.advanceSendWindow(frame.Sequence - path.session.acknowledged)
 				path.session.acknowledged = frame.Sequence
 				consumed := 0
 				for consumed < len(path.session.pending) && path.session.pending[consumed].Sequence <= frame.Sequence {
@@ -193,6 +206,7 @@ func writeSessionFrame(writer io.Writer, value sessionFrame) error {
 type sessionFrameEncoder struct {
 	buffer  bytes.Buffer
 	encoder *json.Encoder
+	value   sessionFrame
 }
 
 func (frame *sessionFrameEncoder) write(writer io.Writer, value sessionFrame) error {
@@ -202,7 +216,10 @@ func (frame *sessionFrameEncoder) write(writer io.Writer, value sessionFrame) er
 	frame.buffer.Reset()
 	var prefix [4]byte
 	frame.buffer.Write(prefix[:])
-	if err := frame.encoder.Encode(value); err != nil {
+	frame.value = value
+	err := frame.encoder.Encode(&frame.value)
+	frame.value = sessionFrame{}
+	if err != nil {
 		return err
 	}
 	packet := frame.buffer.Bytes()
